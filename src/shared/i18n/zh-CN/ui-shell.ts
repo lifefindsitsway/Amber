@@ -123,7 +123,7 @@ export const shell = {
     needSubtitleLanguage: "附带字幕时请选择字幕语言",
     uploading: "上传中…",
     uploadAnyway: "仍然上传",
-    urlPlaceholder: "粘贴视频链接，每行一个；也可以粘贴 B 站合集或 YouTube 播放列表，开始处理前挑选内容",
+    urlPlaceholder: "粘贴视频链接，每行一个，支持 B 站、YouTube、小红书、抖音等平台",
     pasteNote: "已提取分享内容里的 {{count}} 条链接",
     /** The one line under the link box saying what was recognized in it. */
     recognized: {

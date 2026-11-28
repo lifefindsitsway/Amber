@@ -1002,7 +1002,8 @@ export function NewPage() {
                 recognitionExtras.length === 0 ? undefined : `${recognitionId}-more`,
                 relatedCollection === undefined ? undefined : relatedId,
               )}
-              className="w-full font-mono"
+              // Pasted links stay monospaced for checking character by character; the hint is prose in the UI face.
+              className="w-full font-mono placeholder:font-sans"
             />
             {fieldError("links")}
             {unverifiedPrompt}
