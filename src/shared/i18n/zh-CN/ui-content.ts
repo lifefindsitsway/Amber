@@ -456,7 +456,6 @@ export const contentView = {
   },
   /** The platform video's own description under the title row. */
   description: {
-    label: "视频简介",
     expand: "展开",
     collapse: "收起",
     truncated: "原简介较长，这里只保留了前 {{count}} 个字符",

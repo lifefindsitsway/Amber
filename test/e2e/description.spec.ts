@@ -1,7 +1,9 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import { CONTENT_DESCRIPTION_MAX_CHARS } from "../../src/shared/defaults.ts";
+import { BREAKPOINT_SINGLE_PX, CONTENT_DESCRIPTION_MAX_CHARS } from "../../src/shared/defaults.ts";
+import { THEMES } from "../../src/shared/dto/settings.ts";
 import { installMockBackend, LOCAL_CONTENT } from "./mock-backend.ts";
 import { descriptionContentId, descriptionState, type DescriptionLecture } from "./mock-description.ts";
+import { setTheme } from "./mock-usage.ts";
 
 /*
  * A platform video's own description under the content page's title: how it reads collapsed
@@ -12,6 +14,7 @@ import { descriptionContentId, descriptionState, type DescriptionLecture } from 
 test.use({ actionTimeout: 10_000 });
 
 const OUTPUTS_WIDTH_KEY = "amber.content.outputsWidth";
+const SWAPPED_KEY = "amber.content.swapped";
 
 /** One sentence with a link: it fits, so its link shows without expanding. */
 const ONE_SENTENCE = "本期讲检索增强生成的基本思路，课件见 https://example.com/rag-slides 。";
@@ -67,7 +70,7 @@ const descriptionText = (page: Page): Locator => page.getByTestId("content-descr
 const toggle = (page: Page): Locator => page.getByTestId("content-description-toggle");
 const status = (page: Page): Locator => page.getByTestId("content-description-status");
 const fetchButton = (page: Page): Locator => page.getByTestId("content-description-fetch");
-const region = (page: Page): Locator => description(page).getByRole("region", { name: "视频简介" });
+const toggleRow = (page: Page): Locator => page.getByTestId("content-description-toggle-row");
 
 /** Sets up description lecture `n` for this browser context; it is read when the page asks for it. */
 function lecture(page: Page, n: number, setup: Partial<DescriptionLecture> = {}): DescriptionLecture {
@@ -104,6 +107,46 @@ function clipping(page: Page): Promise<{ clipped: boolean; lines: number }> {
   });
 }
 
+/**
+ * The description's left and right edges next to those of the middle column's content box
+ * (inside its padding), the title row and the player above it, all in viewport pixels.
+ */
+function edges(page: Page): Promise<{ description: number[]; content: number[]; title: number[]; player: number[] }> {
+  return description(page).evaluate((element) => {
+    let scroller: HTMLElement | null = element.parentElement;
+    while (scroller !== null && !["auto", "scroll"].includes(getComputedStyle(scroller).overflowY)) scroller = scroller.parentElement;
+    const inner = scroller?.firstElementChild as HTMLElement;
+    const style = getComputedStyle(inner);
+    const box = inner.getBoundingClientRect();
+    const sides = (node: Element | null | undefined): number[] => {
+      const rect = node?.getBoundingClientRect();
+      return rect === undefined ? [] : [rect.left, rect.right];
+    };
+    const player = [...inner.children].find((child) => child.querySelector('[data-testid^="player-"]') !== null);
+    return {
+      description: sides(element),
+      content: [box.left + Number.parseFloat(style.paddingLeft), box.right - Number.parseFloat(style.paddingRight)],
+      title: sides(document.querySelector('[data-testid="content-title"]')?.parentElement?.parentElement),
+      player: sides(player),
+    };
+  });
+}
+
+/** Asserts the description spans the middle column's content width, edge to edge with the title row and the player. */
+async function expectFullWidth(page: Page): Promise<void> {
+  const box = await edges(page);
+  for (const other of [box.content, box.title, box.player]) {
+    expect(other).toHaveLength(2);
+    expect(Math.abs((box.description[0] ?? 0) - (other[0] ?? 0))).toBeLessThanOrEqual(1);
+    expect(Math.abs((box.description[1] ?? 0) - (other[1] ?? 0))).toBeLessThanOrEqual(1);
+  }
+}
+
+/** The middle column's scroll container, wherever the layout put it. */
+function scroller(page: Page): Locator {
+  return page.locator('[data-testid="content-description"]').locator("xpath=ancestor::div[contains(concat(' ', normalize-space(@class), ' '), ' overflow-auto ')][1]");
+}
+
 /** Presses a key until `target` has the focus, as a keyboard user would reach it; fails if it never does. */
 async function tabTo(page: Page, target: Locator, key: "Tab" | "Shift+Tab" = "Tab", limit = 30): Promise<void> {
   for (let presses = 0; presses < limit; presses += 1) {
@@ -130,7 +173,7 @@ test.describe("how a description reads", () => {
     await expect(status(page)).toHaveCount(0);
   });
 
-  test("22 lines: three lines with an ellipsis and no links until 展开; expanded it scrolls inside a capped height with 收起 in view", async ({ page }) => {
+  test("22 lines: three lines with an ellipsis and no links until 展开; expanded it opens in place at full length, with no inner scrolling", async ({ page }) => {
     await installMockBackend(page);
     lecture(page, 2, { description: LONG, checkedAt: 1 });
     await openLecture(page, 2);
@@ -139,22 +182,31 @@ test.describe("how a description reads", () => {
     await expect(descriptionText(page).getByRole("link")).toHaveCount(0);
     await expect(toggle(page)).toHaveText("展开");
     await expect(toggle(page)).toHaveAttribute("aria-expanded", "false");
+    const controls = await toggle(page).getAttribute("aria-controls");
+    expect(controls).toBe(await descriptionText(page).getAttribute("id"));
 
     await toggle(page).click();
     await expect(toggle(page)).toHaveText("收起");
     await expect(toggle(page)).toHaveAttribute("aria-expanded", "true");
+    await expect(toggle(page)).toHaveAttribute("aria-controls", controls ?? "");
     await expect(descriptionText(page)).toHaveText(LONG);
     const link = descriptionText(page).getByRole("link");
     await expect(link).toHaveCount(1);
     await expect(link).toHaveAttribute("href", LONG_URL);
     await expect(link).toHaveAttribute("rel", "noopener noreferrer");
-    const box = await region(page).evaluate((element) => {
-      const rem = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
-      return { height: element.clientHeight, scroll: element.scrollHeight, cap: Math.min(Math.max(7.5 * rem, 0.3 * window.innerHeight), 20 * rem) };
-    });
-    expect(box.height).toBeLessThanOrEqual(box.cap + 0.5);
-    expect(box.scroll).toBeGreaterThan(box.height);
-    await expect(toggle(page)).toBeInViewport();
+    // All 22 lines are laid out at full height; nothing inside the description scrolls or takes the focus.
+    expect(await clipping(page)).toEqual({ clipped: false, lines: LONG_LINES.length });
+    const inner = await description(page).evaluate((element) =>
+      [element, ...element.querySelectorAll("*")].map((node) => ({
+        overflow: getComputedStyle(node).overflowY,
+        scrolls: node.scrollHeight > node.clientHeight + 1 && getComputedStyle(node).overflowY !== "visible",
+        maxHeight: getComputedStyle(node).maxHeight,
+        tabIndex: node.getAttribute("tabindex"),
+      })),
+    );
+    for (const node of inner) expect(node).toEqual({ overflow: "visible", scrolls: false, maxHeight: "none", tabIndex: null });
+    await expect(description(page).getByRole("region")).toHaveCount(0);
+    await expectFullWidth(page);
 
     await toggle(page).click();
     await expect(toggle(page)).toHaveText("展开");
@@ -197,15 +249,20 @@ test.describe("how a description reads", () => {
     await toggle(page).click();
     const note = page.getByTestId("content-description-truncated");
     await expect(note).toHaveText(TRUNCATED_NOTE);
-    // The last thing inside the scrolling region, after the text.
-    expect(await region(page).evaluate((element) => element.lastElementChild?.getAttribute("data-testid"))).toBe("content-description-truncated");
-    await region(page).evaluate((element) => {
+    // At the end of the expanded text, right before 「收起」.
+    expect(await note.evaluate((element) => [element.previousElementSibling?.getAttribute("data-testid"), element.nextElementSibling?.getAttribute("data-testid")])).toEqual([
+      "content-description-text",
+      "content-description-toggle-row",
+    ]);
+    // The column itself scrolls down to it.
+    await scroller(page).evaluate((element) => {
       element.scrollTop = element.scrollHeight;
     });
     await expect(note).toBeInViewport();
+    await expect(toggle(page)).toBeInViewport();
   });
 
-  test("it sits under the small print as plain text: text-sm, the muted colour, at most 70ch wide, no box", async ({ page }) => {
+  test("it sits under the small print as plain text: text-sm, the muted colour, a 1.7 line height, the column's full width, no box", async ({ page }) => {
     await installMockBackend(page);
     lecture(page, 2, { description: LONG, checkedAt: 1 });
     await openLecture(page, 2);
@@ -219,35 +276,36 @@ test.describe("how a description reads", () => {
         span.remove();
         return values;
       };
-      const ch = document.createElement("div");
-      ch.style.width = "70ch";
-      element.append(ch);
-      const seventy = ch.getBoundingClientRect().width;
-      ch.remove();
       const style = getComputedStyle(element);
+      const text = getComputedStyle(element.querySelector('[data-testid="content-description-text"]') as Element);
       const meta = element.previousElementSibling as HTMLElement;
       return {
         fontSize: style.fontSize,
         textSm: probe("text-sm").fontSize,
         color: style.color,
         muted: probe("text-muted").color,
-        maxWidth: Number.parseFloat(style.maxWidth),
-        seventy,
+        lineHeight: Number.parseFloat(style.lineHeight) / Number.parseFloat(style.fontSize),
+        textLineHeight: Number.parseFloat(text.lineHeight) / Number.parseFloat(text.fontSize),
+        maxWidth: style.maxWidth,
         border: [style.borderTopWidth, style.borderBottomWidth, style.borderLeftWidth, style.borderRightWidth],
         background: style.backgroundColor,
         heading: element.querySelector("h1, h2, h3, h4, h5, h6") !== null,
-        belowMeta: element.getBoundingClientRect().top >= meta.getBoundingClientRect().bottom,
+        gapToMeta: element.getBoundingClientRect().top - meta.getBoundingClientRect().bottom,
         metaText: meta.textContent,
       };
     });
     expect(look.fontSize).toBe(look.textSm);
     expect(look.color).toBe(look.muted);
-    expect(Math.abs(look.maxWidth - look.seventy)).toBeLessThanOrEqual(0.5);
+    expect(look.lineHeight).toBeCloseTo(1.7, 2);
+    expect(look.textLineHeight).toBeCloseTo(1.7, 2);
+    expect(look.maxWidth).toBe("none");
     expect(look.border).toEqual(["0px", "0px", "0px", "0px"]);
     expect(look.background).toBe("rgba(0, 0, 0, 0)");
     expect(look.heading).toBe(false);
-    expect(look.belowMeta).toBe(true);
+    // The title row's own 4 px gap, and 4 px more of its own.
+    expect(look.gapToMeta).toBeCloseTo(8, 0);
     expect(look.metaText).toContain("B 站");
+    await expectFullWidth(page);
   });
 });
 
@@ -389,7 +447,7 @@ test.describe("when 获取简介 is offered", () => {
 });
 
 test.describe("expanding with the keyboard", () => {
-  test("the toggle and the scrolling region take the focus; scrolling inside reaches the end, then moves the column", async ({ page }) => {
+  test("the toggle keeps the focus; the text is no stop of its own, its link is; the wheel over it scrolls the column", async ({ page }) => {
     // Short enough that the middle column scrolls.
     await page.setViewportSize({ width: 1280, height: 560 });
     await installMockBackend(page);
@@ -400,44 +458,174 @@ test.describe("expanding with the keyboard", () => {
     await page.keyboard.press("Enter");
     await expect(toggle(page)).toHaveAttribute("aria-expanded", "true");
     await expect(toggle(page)).toBeFocused();
-    // The region comes before the toggle, its link inside it.
-    await tabTo(page, region(page), "Shift+Tab");
-    await expect(region(page)).toHaveAttribute("tabindex", "0");
-    // 收起 sits below the region, not inside it: scrolling the region does not move it.
-    const toggleBelow = (): Promise<number> =>
-      page.evaluate(() => {
-        const button = document.querySelector('[data-testid="content-description-toggle"]') as Element;
-        const area = document.querySelector('[data-testid="content-description"] [role="region"]') as Element;
-        return area.contains(button) ? Number.NaN : button.getBoundingClientRect().top - area.getBoundingClientRect().bottom;
-      });
-    const below = await toggleBelow();
-    expect(below).toBeGreaterThanOrEqual(0);
-    await page.keyboard.press("End");
-    await expect.poll(() => region(page).evaluate((element) => element.scrollHeight - element.clientHeight - element.scrollTop)).toBeLessThanOrEqual(1);
-    expect(Math.abs((await toggleBelow()) - below)).toBeLessThanOrEqual(0.5);
+    // Going back from the toggle reaches the link inside the text: nothing in between takes the focus.
+    await page.keyboard.press("Shift+Tab");
+    await expect(descriptionText(page).getByRole("link")).toBeFocused();
 
-    // The nearest scrolling ancestor beyond the region: the middle column.
-    const columnTop = (): Promise<number> =>
-      region(page).evaluate((element) => {
-        for (let node = element.parentElement; node !== null; node = node.parentElement) {
-          const overflow = getComputedStyle(node).overflowY;
-          if ((overflow === "auto" || overflow === "scroll") && node.scrollHeight > node.clientHeight) return node.scrollTop;
-        }
-        return Number.NaN;
-      });
+    const columnTop = (): Promise<number> => scroller(page).evaluate((element) => element.scrollTop);
     const before = await columnTop();
-    expect(Number.isNaN(before)).toBe(false);
-    const box = await region(page).boundingBox();
-    if (box === null) throw new Error("no region");
-    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    const box = await descriptionText(page).boundingBox();
+    if (box === null) throw new Error("no text");
+    await page.mouse.move(box.x + box.width / 2, box.y + 10);
     await page.mouse.wheel(0, 200);
     await expect.poll(columnTop).toBeGreaterThan(before);
 
     await toggle(page).focus();
     await page.keyboard.press("Enter");
     await expect(toggle(page)).toHaveAttribute("aria-expanded", "false");
-    await expect(region(page)).toHaveCount(0);
+    await expect(toggle(page)).toBeFocused();
   });
+});
+
+test.describe("collapsing from far down", () => {
+  /** The middle column's visible area and where 「收起」 and the text are, in viewport pixels. */
+  function geometry(page: Page): Promise<{ top: number; bottom: number; toggle: DOMRect; row: DOMRect; text: DOMRect; hit: boolean }> {
+    return page.evaluate(() => {
+      const button = document.querySelector('[data-testid="content-description-toggle"]') as HTMLElement;
+      const row = document.querySelector('[data-testid="content-description-toggle-row"]') as HTMLElement;
+      const text = document.querySelector('[data-testid="content-description-text"]') as HTMLElement;
+      let scroller: HTMLElement | null = text.parentElement;
+      while (scroller !== null && !["auto", "scroll"].includes(getComputedStyle(scroller).overflowY)) scroller = scroller.parentElement;
+      const area = (scroller as HTMLElement).getBoundingClientRect();
+      const rect = button.getBoundingClientRect();
+      const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      return {
+        top: area.top + (scroller as HTMLElement).clientTop,
+        bottom: area.top + (scroller as HTMLElement).clientTop + (scroller as HTMLElement).clientHeight,
+        toggle: rect.toJSON() as DOMRect,
+        row: row.getBoundingClientRect().toJSON() as DOMRect,
+        text: text.getBoundingClientRect().toJSON() as DOMRect,
+        hit: hit === button || button.contains(hit),
+      };
+    });
+  }
+
+  // Windows display scaling: fractional device pixels must not open a gap under the stuck row or misalign the edges.
+  for (const scale of [1, 1.25, 1.5]) {
+    test.describe(`at ${scale * 100}% scaling`, () => {
+      test.use({ deviceScaleFactor: scale });
+      test("expanded, 收起 sticks to the column's bottom while the end is below it, then lands back on the description's start", async ({ page }) => {
+        await stickThenCollapse(page);
+      });
+    });
+  }
+
+  async function stickThenCollapse(page: Page): Promise<void> {
+    await page.setViewportSize({ width: 1280, height: 560 });
+    await installMockBackend(page);
+    lecture(page, 6, { description: TRUNCATED, checkedAt: 1 });
+    await openLecture(page, 6);
+    await toggle(page).click();
+    await expect(toggle(page)).toHaveText("收起");
+    await expectFullWidth(page);
+
+    // Scroll the column so the middle of the text sits in the middle of its visible area.
+    await scroller(page).evaluate((element) => {
+      const text = element.querySelector('[data-testid="content-description-text"]') as HTMLElement;
+      const area = element.getBoundingClientRect();
+      const rect = text.getBoundingClientRect();
+      element.scrollTop += rect.top + rect.height / 2 - (area.top + element.clientHeight / 2);
+    });
+    await expect(toggleRow(page)).toHaveAttribute("data-stuck", "");
+    const stuck = await geometry(page);
+    // The text runs on below the visible area; 收起 is inside it, on its bottom edge, and on top.
+    expect(stuck.text.bottom).toBeGreaterThan(stuck.bottom + 20);
+    expect(stuck.text.top).toBeLessThan(stuck.top);
+    expect(Math.abs(stuck.row.bottom - stuck.bottom)).toBeLessThanOrEqual(1);
+    expect(stuck.toggle.top).toBeGreaterThanOrEqual(stuck.top);
+    expect(stuck.toggle.bottom).toBeLessThanOrEqual(stuck.bottom + 0.5);
+    expect(stuck.hit).toBe(true);
+    await expect(toggle(page)).toBeInViewport();
+    // Stuck, its ground is opaque and its divider drawn; the divider sits above the button, not across it.
+    const paint = await toggleRow(page).evaluate((element) => [getComputedStyle(element).backgroundColor, getComputedStyle(element).borderTopWidth]);
+    expect(paint[0]).not.toBe("rgba(0, 0, 0, 0)");
+    expect(paint[1]).toBe("1px");
+    expect(stuck.toggle.top).toBeGreaterThan(stuck.row.top + 1);
+
+    // At the end of the text it is back in its natural place, with no divider showing; its ground
+    // stays the page's own surface, so nothing shows there either.
+    await scroller(page).evaluate((element) => {
+      element.scrollTop = element.scrollHeight;
+    });
+    await expect(toggleRow(page)).not.toHaveAttribute("data-stuck", "");
+    const settled = await geometry(page);
+    expect(settled.row.bottom).toBeLessThan(settled.bottom - 1);
+    expect(settled.row.top).toBeGreaterThanOrEqual(settled.text.bottom - 0.5);
+    const natural = await toggleRow(page).evaluate((element) => ({
+      ground: getComputedStyle(element).backgroundColor,
+      page: getComputedStyle(document.body).backgroundColor,
+      divider: getComputedStyle(element).borderTopColor,
+    }));
+    expect(natural.ground).toBe(natural.page);
+    expect(natural.divider).toBe("rgba(0, 0, 0, 0)");
+
+    // Back to the middle, then collapse from the stuck position: the start comes back into view.
+    await scroller(page).evaluate((element) => {
+      const text = element.querySelector('[data-testid="content-description-text"]') as HTMLElement;
+      const area = element.getBoundingClientRect();
+      const rect = text.getBoundingClientRect();
+      element.scrollTop += rect.top + rect.height / 2 - (area.top + element.clientHeight / 2);
+    });
+    await expect(toggleRow(page)).toHaveAttribute("data-stuck", "");
+    await expect(description(page)).not.toBeInViewport({ ratio: 1 });
+    await toggle(page).click();
+    await expect(toggle(page)).toHaveText("展开");
+    await expect(toggle(page)).toBeFocused();
+    await expect(descriptionText(page)).toBeInViewport({ ratio: 1 });
+    const back = await geometry(page);
+    expect(back.text.top).toBeGreaterThanOrEqual(back.top - 0.5);
+    await expect(toggleRow(page)).not.toHaveAttribute("data-stuck", "");
+  }
+
+  test("collapsing with the start in view leaves the column where it is", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await installMockBackend(page);
+    lecture(page, 2, { description: LONG, checkedAt: 1 });
+    await openLecture(page, 2);
+    await toggle(page).click();
+    const before = await scroller(page).evaluate((element) => element.scrollTop);
+    await toggle(page).click();
+    await expect(toggle(page)).toHaveText("展开");
+    expect(await scroller(page).evaluate((element) => element.scrollTop)).toBe(before);
+  });
+
+  for (const theme of THEMES) {
+    test(`stuck, its ground is the column's own background and its divider the line colour, in the ${theme} theme`, async ({ page }) => {
+      await page.setViewportSize({ width: 1280, height: 560 });
+      await installMockBackend(page);
+      lecture(page, 6, { description: TRUNCATED, checkedAt: 1 });
+      await setTheme(page, theme);
+      await openLecture(page, 6);
+      await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+      await toggle(page).click();
+      await scroller(page).evaluate((element) => {
+        const text = element.querySelector('[data-testid="content-description-text"]') as HTMLElement;
+        element.scrollTop += text.getBoundingClientRect().top - element.getBoundingClientRect().top + 40;
+      });
+      await expect(toggleRow(page)).toHaveAttribute("data-stuck", "");
+      const colours = await toggleRow(page).evaluate((element) => {
+        // What is actually painted behind the description: the first opaque background up the tree.
+        let backdrop = "rgba(0, 0, 0, 0)";
+        for (let node = element.parentElement; node !== null; node = node.parentElement) {
+          const colour = getComputedStyle(node).backgroundColor;
+          if (colour !== "rgba(0, 0, 0, 0)" && colour !== "transparent") {
+            backdrop = colour;
+            break;
+          }
+        }
+        const probe = document.createElement("span");
+        probe.style.color = "var(--color-line)";
+        element.append(probe);
+        const line = getComputedStyle(probe).color;
+        probe.remove();
+        const style = getComputedStyle(element);
+        return { ground: style.backgroundColor, backdrop, divider: style.borderTopColor, line };
+      });
+      expect(colours.backdrop).not.toBe("rgba(0, 0, 0, 0)");
+      expect(colours.ground).toBe(colours.backdrop);
+      expect(colours.divider).toBe(colours.line);
+    });
+  }
 });
 
 test.describe("width", () => {
@@ -465,16 +653,20 @@ test.describe("width", () => {
     const wide = await middleWidth(page, 400);
     await expect(toggle(page)).toHaveCount(0);
     expect(await clipping(page)).toEqual({ clipped: false, lines: 2 });
+    await expectFullWidth(page);
     const narrow = await middleWidth(page, 1600);
     expect(narrow).toBeLessThan(wide);
     await expect(toggle(page)).toHaveText("展开");
     expect(await clipping(page)).toEqual({ clipped: true, lines: 3 });
+    await expectFullWidth(page);
     // The column widening and narrowing again re-measures in place, without a reload.
     await page.setViewportSize({ width: 2400, height: 900 });
     await expect(toggle(page)).toHaveCount(0);
     expect((await clipping(page)).clipped).toBe(false);
+    await expectFullWidth(page);
     await page.setViewportSize({ width: 1600, height: 900 });
     await expect(toggle(page)).toHaveText("展开");
+    await expectFullWidth(page);
 
     for (const [n, toggled] of [
       [31, false],
@@ -486,6 +678,61 @@ test.describe("width", () => {
         await expect(toggle(page)).toHaveCount(toggled ? 1 : 0);
       }
     }
+  });
+
+  test("it follows the column as it is dragged, swapped, widened by folding the sidebar and laid out as a single column, without a reload", async ({ page }) => {
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await installMockBackend(page);
+    lecture(page, 30, { description: ONE_LONG_LINE, checkedAt: 1 });
+    await openLecture(page, 30);
+    await middleWidth(page, 400);
+    await expect(toggle(page)).toHaveCount(0);
+    const descriptionWidth = (): Promise<number> => description(page).evaluate((element) => element.getBoundingClientRect().width);
+    const start = await descriptionWidth();
+
+    // Dragging the splitter toward the middle column narrows it until the line needs 展开.
+    const splitter = await page.getByTestId("content-splitter").boundingBox();
+    if (splitter === null) throw new Error("no splitter");
+    const x = splitter.x + splitter.width / 2;
+    const y = splitter.y + splitter.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x - 400, y, { steps: 8 });
+    await page.mouse.move(x - 800, y, { steps: 8 });
+    await page.mouse.up();
+    await expect.poll(descriptionWidth).toBeLessThan(start - 300);
+    await expect(toggle(page)).toHaveText("展开");
+    await expectFullWidth(page);
+    // And back: wide enough again, 展开 goes away.
+    const back = await page.getByTestId("content-splitter").boundingBox();
+    if (back === null) throw new Error("no splitter");
+    await page.mouse.move(back.x + back.width / 2, y);
+    await page.mouse.down();
+    await page.mouse.move(back.x + back.width / 2 + 800, y, { steps: 16 });
+    await page.mouse.up();
+    await expect(toggle(page)).toHaveCount(0);
+    await expectFullWidth(page);
+
+    // Swapped columns: still the full middle width.
+    await page.evaluate((key) => localStorage.setItem(key, "1"), SWAPPED_KEY);
+    await page.reload();
+    await expect(page.getByTestId("content-title")).toBeVisible();
+    await expectFullWidth(page);
+    await page.evaluate((key) => localStorage.removeItem(key), SWAPPED_KEY);
+    await page.reload();
+    await expect(page.getByTestId("content-title")).toBeVisible();
+
+    // Folding the sidebar widens the column in place.
+    const beforeFold = await descriptionWidth();
+    await page.getByTestId("sidebar").getByRole("button", { name: "折叠侧栏" }).click();
+    await expect.poll(descriptionWidth).toBeGreaterThan(beforeFold + 50);
+    await expectFullWidth(page);
+
+    // A window too narrow for columns: the single layout, the line clipped again.
+    await page.setViewportSize({ width: BREAKPOINT_SINGLE_PX - 360, height: 900 });
+    await expect(page.locator('[data-layout="single"]')).toBeVisible();
+    await expect(toggle(page)).toHaveText("展开");
+    await expectFullWidth(page);
   });
 });
 
