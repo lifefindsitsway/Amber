@@ -20,12 +20,50 @@ const NOTE_ID = /^[0-9a-f]{24}$/;
 const STATE_SCRIPT = /<script[^>]{0,256}>\s*window\.__INITIAL_STATE__\s*=\s*/;
 const IDENTIFIER_CHAR = /[A-Za-z0-9_$]/;
 const UNDEFINED = "undefined";
+/** Collection constructions the serializer emits; each is replaced by `null` as a whole. */
+const CONSTRUCTIONS = ["new Map(", "new Set("];
+
+/**
+ * The index of the `)` closing the call whose `(` is at `open`: parentheses, brackets and
+ * braces are balanced outside strings. `undefined` when the text ends first.
+ */
+function callEnd(text: string, open: number): number | undefined {
+  let depth = 0;
+  let inString = false;
+  for (let index = open; index < text.length; index++) {
+    const char = text[index] as string;
+    if (inString) {
+      if (char === "\\") {
+        index++;
+      } else if (char === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+    } else if (char === "(" || char === "[" || char === "{") {
+      depth++;
+    } else if (char === ")" || char === "]" || char === "}") {
+      depth--;
+      if (depth === 0) {
+        return char === ")" ? index : undefined;
+      }
+    } else if (char === "<") {
+      return undefined;
+    }
+  }
+  return undefined;
+}
 
 /**
  * The object literal starting at `start` as JSON text: braces and brackets are balanced
  * outside strings, and only there the bare word `undefined` (which the page's serializer
- * writes for absent values) becomes `null`. Nothing outside the literal is looked at, and no
- * part of the page is ever evaluated. `undefined` when there is no complete literal.
+ * writes for absent values) becomes `null`, and so does a `new Map(…)` or `new Set(…)`
+ * construction (the page for a logged-in viewer writes some of its caches that way, which
+ * would otherwise make the whole state unreadable; Amber reads none of them). Nothing outside
+ * the literal is looked at, and no part of the page is ever evaluated. `undefined` when there
+ * is no complete literal.
  */
 function objectLiteralAt(text: string, start: number): string | undefined {
   if (text[start] !== "{") {
@@ -58,6 +96,14 @@ function objectLiteralAt(text: string, start: number): string | undefined {
     } else if (char === "<") {
       // A literal never contains a raw `<` outside a string; the script ended early.
       return undefined;
+    } else if (char === "n" && !IDENTIFIER_CHAR.test(text[index - 1] ?? "") && CONSTRUCTIONS.some((prefix) => text.startsWith(prefix, index))) {
+      const end = callEnd(text, text.indexOf("(", index));
+      if (end === undefined) {
+        return undefined;
+      }
+      parts.push(text.slice(copied, index), "null");
+      index = end;
+      copied = end + 1;
     } else if (
       char === "u" &&
       text.startsWith(UNDEFINED, index) &&

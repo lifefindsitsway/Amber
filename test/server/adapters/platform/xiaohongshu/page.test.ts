@@ -17,6 +17,17 @@ describe("initialStateOf", () => {
     expect(initialStateOf(html)).toEqual({ a: null, b: "undefined", c: [null], undefinedKey: 'x"undefined' });
   });
 
+  it("reads the state of a logged-in viewer, whose page writes some caches as new Map(...) and new Set(...)", () => {
+    const html =
+      '<script>window.__INITIAL_STATE__={"user":{"loggedIn":true},"note":{"detailMap":new Map([]),"seen":new Set(["a)",["b"],{"c":")"}]),"text":"new Map(1)","renewMap":1}}</script>';
+    expect(initialStateOf(html)).toEqual({ user: { loggedIn: true }, note: { detailMap: null, seen: null, text: "new Map(1)", renewMap: 1 } });
+    expect(loggedInOf(html)).toBe(true);
+    // A construction cut off before its closing parenthesis leaves no complete literal.
+    expect(initialStateOf('<script>window.__INITIAL_STATE__={"a":new Map([["x",1]</script>')).toBeUndefined();
+    // Anything else that is not JSON still makes the state unreadable: nothing is evaluated.
+    expect(initialStateOf('<script>window.__INITIAL_STATE__={"a":new Date(1)}</script>')).toBeUndefined();
+  });
+
   it("reads only the literal: scripts and undefined around it change nothing", () => {
     const decorated = MOBILE.replace(
       "<script>window.__INITIAL_STATE__=",
