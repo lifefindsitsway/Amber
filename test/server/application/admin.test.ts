@@ -1,6 +1,9 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { LocalFileStore } from "../../../src/server/adapters/file-store/local-file-store.ts";
+import { AdminService } from "../../../src/server/application/admin.ts";
+import { SessionRevocations } from "../../../src/server/application/session-revocations.ts";
 import { isAmberError } from "../../../src/server/domain/errors.ts";
 import type { LlmStreamEvent } from "../../../src/server/domain/llm.ts";
 import type { RequestPrincipal } from "../../../src/server/domain/user.ts";
@@ -17,6 +20,7 @@ import {
   createLocalContent,
   createTaskOfKind,
   LOCAL,
+  silentLogger,
   taskOf,
   waitFor,
   type Harness,
@@ -330,5 +334,60 @@ describe("resetting all credentials", () => {
     // Instance settings keep working with the audit field present.
     expect(h.settings.patch(LOCAL, { concurrencyPipeline: 3 }).concurrencyPipeline).toBe(3);
     expect(h.repository.withTransaction((scope) => scope.instanceSettings.get()?.credentialsResetAt)).toBe(credentialsResetAt);
+  });
+});
+
+describe("platform logins in progress", () => {
+  /** The administration with the harness's login coordinator, and a login attempt per user that records its cancellation. */
+  function setup() {
+    const h = harness();
+    const admin = new AdminService({
+      repository: h.repository,
+      bus: h.bus,
+      control: {
+        kick: () => h.scheduler.kick(),
+        abortTask: (taskId) => h.scheduler.abortTask(taskId),
+        settleTasks: (taskIds) => h.scheduler.settleTasks(taskIds),
+        isExecuting: (taskId) => h.scheduler.isExecuting(taskId),
+      },
+      chat: h.chat,
+      hasher: fakeHasher,
+      revocations: new SessionRevocations(),
+      files: new LocalFileStore(h.dir),
+      fileDeleter: h.fileDeleter,
+      rotation: { rotate: async () => undefined },
+      platformLogins: h.platformAccounts.coordinator,
+      logger: silentLogger,
+      newId: h.newId,
+    });
+    const cancelled: string[] = [];
+    const begin = (userId: string, platform: "bilibili" | "youtube") =>
+      h.platformAccounts.coordinator.begin(userId, platform, { session: null, cancel: () => void cancelled.push(`${userId}/${platform}`) });
+    return { h, admin, cancelled, begin };
+  }
+
+  it("end, and can no longer store anything, once their user is suspended or deleted", async () => {
+    const s = setup();
+    const bobs = s.begin(BOB.userId, "bilibili");
+    const locals = s.begin(LOCAL.userId, "bilibili");
+    s.admin.patchUser(LOCAL, BOB.userId, { status: "suspended" });
+    expect(s.cancelled).toEqual([`${BOB.userId}/bilibili`]);
+    expect(s.h.platformAccounts.saveAttemptLogin(bobs, ".bilibili.com\tTRUE\t/\tTRUE\t0\tSESSDATA\t<placeholder>", "valid")).toBe(false);
+    s.admin.patchUser(LOCAL, BOB.userId, { status: "active" });
+
+    s.begin(BOB.userId, "youtube");
+    await s.admin.deleteUser(LOCAL, BOB.userId);
+    expect(s.cancelled).toEqual([`${BOB.userId}/bilibili`, `${BOB.userId}/youtube`]);
+    expect(s.h.platformAccounts.coordinator.isCurrent(locals)).toBe(true);
+  });
+
+  it("end for everyone when every credential is reset", async () => {
+    const s = setup();
+    const bobs = s.begin(BOB.userId, "bilibili");
+    s.begin(LOCAL.userId, "youtube");
+    await s.admin.resetCredentials(LOCAL);
+    expect(s.cancelled.sort()).toEqual([`${BOB.userId}/bilibili`, `${LOCAL.userId}/youtube`]);
+    expect(s.h.platformAccounts.saveAttemptLogin(bobs, ".bilibili.com\tTRUE\t/\tTRUE\t0\tSESSDATA\t<placeholder>", "valid")).toBe(false);
+    expect(countRows(s.h.db, "platform_account")).toBe(0);
   });
 });

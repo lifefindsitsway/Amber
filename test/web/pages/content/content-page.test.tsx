@@ -238,6 +238,7 @@ describe("ContentPage", () => {
         { platform: "bilibili", credentialStatus: "configured", hasCredential: true, status },
         { platform: "youtube", credentialStatus: "configured", hasCredential: true, status: "expired" },
       ],
+      methods: { hostLogin: [], browserCookies: ["youtube"], qrLogin: [] },
     });
     mockApi({ ...contentRoutes(), "GET /api/platform-accounts": { body: accounts("expired") } });
     const { unmount } = renderApp(<ContentPage />, { route: "/contents/c1", path: "/contents/:id" });

@@ -9,6 +9,7 @@ import { NodeProcessRunner, ProcessRunError } from "../../../../src/server/adapt
 import { downloadAudio } from "../../../../src/server/adapters/platform/shared.ts";
 import {
   baseArgs,
+  browserSessionEnv,
   classifyYtDlpFailure,
   COOKIES_DIR,
   redactUpstream,
@@ -356,5 +357,24 @@ describe("the pinned yt-dlp binary", () => {
       expect(readdirSync(dataDir).filter((name) => name !== "tmp")).toEqual(["audio.partial"]);
       expect(progress.at(-1)).toBe(1);
     }, 60_000);
+  });
+});
+
+describe("the desktop session of a browser profile read on Linux", () => {
+  const SESSION = { HOME: "/home/amber-test", XDG_CONFIG_HOME: "/home/amber-test/.config", XDG_RUNTIME_DIR: "/run/user/1000", DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus" };
+
+  it("takes only the session's home, config, runtime directory and bus from the parent", () => {
+    expect(browserSessionEnv({ ...SESSION, PATH: "/usr/bin", DISPLAY: ":0", AMBER_SECRET_KEY: "<placeholder>", AMBER_HOST_BROWSER: "1", LANG: "C.UTF-8", XDG_RUNTIME_DIR: "/run/user/1000" })).toEqual(SESSION);
+    expect(browserSessionEnv({ HOME: "", XDG_RUNTIME_DIR: undefined })).toEqual({});
+  });
+
+  it("reaches the browser-cookie dump only, never another run", async () => {
+    const runner = new ScriptedRunner(() => ({ stdout: "{}" }));
+    const dataDir = mkdtempSync(join(tmpdir(), "amber-ytdlp-"));
+    const ytDlp = new YtDlp({ runner, binDir: BIN_DIR, dataDir, env: { LANG: "C.UTF-8" }, browserSessionEnv: SESSION });
+    await ytDlp.dumpBrowserCookies({ browser: "chrome", extractors: ["youtube"], signal: signal() }).catch(() => undefined);
+    await ytDlp.run({ args: ["--dump-single-json", "https://www.youtube.com/watch?v=placeholder0"], extractors: ["youtube"], signal: signal() });
+    expect(runner.specs[0]?.env).toEqual({ LANG: "C.UTF-8", ...SESSION });
+    expect(runner.specs[1]?.env).toEqual({ LANG: "C.UTF-8" });
   });
 });

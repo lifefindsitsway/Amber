@@ -8,10 +8,12 @@ import type { RequestPrincipal } from "../domain/user.ts";
 import { OutboundHttpError } from "../ports/outbound-http.ts";
 import type { PlatformQrLogin } from "../ports/platform-login.ts";
 import type { PlatformAccountService } from "./platform-accounts.ts";
+import type { LoginSessionGuard, LoginTicket } from "./platform-login-coordinator.ts";
 
 export interface PlatformQrLoginServiceOptions {
   logins: readonly PlatformQrLogin[];
-  accounts: Pick<PlatformAccountService, "saveConfirmedLogin">;
+  /** Stores the login and lends its coordinator, which every login write of the process goes through. */
+  accounts: Pick<PlatformAccountService, "saveAttemptLogin" | "coordinator">;
   now?: () => number;
   newId?: () => string;
 }
@@ -25,6 +27,8 @@ interface Attempt {
   /** When the platform was last asked (or the code was issued). */
   polledAt: number;
   inflight: Promise<void> | undefined;
+  /** The attempt's registration with the login coordinator; set right after creation. */
+  ticket: LoginTicket | undefined;
 }
 
 interface Slot {
@@ -45,7 +49,9 @@ function isOver(status: PlatformQrStatus): boolean {
  * once per `QR_POLL_INTERVAL_MS` per attempt, however many clients poll, and never after
  * the attempt is over or past its `expiresAt`. A failed poll keeps the last status, so a
  * network hiccup does not end a login the user is still confirming. Only a confirmed code
- * produces a `PlatformAccount`, and only if its attempt is still the current one.
+ * produces a `PlatformAccount`, and only through the login coordinator: anything that took the
+ * attempt's place since (another login of the platform, removing it, suspending the user,
+ * the session that started it ending) turns it `expired` and nothing is stored.
  */
 export class PlatformQrLoginService {
   private readonly options: PlatformQrLoginServiceOptions;
@@ -59,7 +65,13 @@ export class PlatformQrLoginService {
     this.newId = options.newId ?? monotonicFactory();
   }
 
-  async start(principal: RequestPrincipal, platform: Platform, signal: AbortSignal): Promise<PlatformQrAttemptDto> {
+  /** The platforms with a QR login. */
+  get platforms(): Platform[] {
+    return this.options.logins.map((login) => login.platform);
+  }
+
+  /** `session` is the one that started the attempt; the login is stored only while it stays valid. */
+  async start(principal: RequestPrincipal, platform: Platform, signal: AbortSignal, session: LoginSessionGuard | null = null): Promise<PlatformQrAttemptDto> {
     const login = this.loginFor(platform);
     const ticket = await login.start(signal);
     const now = this.now();
@@ -70,12 +82,15 @@ export class PlatformQrLoginService {
       status: "pending",
       polledAt: now,
       inflight: undefined,
+      ticket: undefined,
     };
     const slotKey = this.slotKey(principal.userId, platform);
     const previous = this.slots.get(slotKey)?.current;
     if (previous !== undefined && !isOver(previous.status)) {
       this.end(previous, "expired");
     }
+    // Registering cancels any other login attempt of this user and platform, whatever its kind.
+    attempt.ticket = this.options.accounts.coordinator.begin(principal.userId, platform, { session, cancel: () => this.end(attempt, "expired") });
     this.slots.set(slotKey, { current: attempt, ...(previous === undefined ? {} : { replacedId: previous.id }) });
     return { attemptId: attempt.id, qrUrl: ticket.qrUrl, expiresAt: attempt.expiresAt };
   }
@@ -125,8 +140,8 @@ export class PlatformQrLoginService {
       return;
     }
     if (result.status === "confirmed") {
-      this.options.accounts.saveConfirmedLogin(owner, platform, result.cookies);
-      this.end(attempt, "confirmed");
+      const saved = attempt.ticket !== undefined && this.options.accounts.saveAttemptLogin(attempt.ticket, result.cookies, "valid");
+      this.end(attempt, saved ? "confirmed" : "expired");
     } else if (result.status === "expired") {
       this.end(attempt, "expired");
     } else {
@@ -135,8 +150,14 @@ export class PlatformQrLoginService {
   }
 
   private end(attempt: Attempt, status: "confirmed" | "expired"): void {
+    if (isOver(attempt.status)) {
+      return;
+    }
     attempt.status = status;
     attempt.key = undefined;
+    if (attempt.ticket !== undefined) {
+      this.options.accounts.coordinator.finish(attempt.ticket);
+    }
   }
 
   private loginFor(platform: Platform): PlatformQrLogin {

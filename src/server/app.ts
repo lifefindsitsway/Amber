@@ -34,6 +34,7 @@ import type { ContentPackExportService } from "./application/content-pack-export
 import type { ContentPackImportService } from "./application/content-pack-import.ts";
 import type { SpeakerService } from "./application/speakers.ts";
 import type { PlatformAccountService } from "./application/platform-accounts.ts";
+import type { PlatformHostLoginService } from "./application/platform-host-login.ts";
 import type { PlatformQrLoginService } from "./application/platform-qr-login.ts";
 import type { RelinkService } from "./application/relink.ts";
 import type { BackupExportService } from "./application/backup-export.ts";
@@ -158,6 +159,11 @@ export interface AppDeps {
   platformAccounts?: PlatformAccountService;
   /** Server mode only: QR code login. */
   platformQrLogin?: PlatformQrLoginService;
+  /**
+   * Server mode, only while the host-browser switch is in effect: the official login page in
+   * the host's browser, and reading the host's browser profile for administrators.
+   */
+  platformHostLogin?: PlatformHostLoginService;
   asrProfiles?: AsrProfileService;
   providers?: ProviderService;
   /** The register of models Amber does not call, `/api/other-models*`. */
@@ -427,6 +433,7 @@ export async function buildApp(deps: AppDeps): Promise<BuiltApp> {
       platformAccounts: deps.platformAccounts,
       mode: deps.mode,
       ...(deps.platformQrLogin === undefined ? {} : { qrLogin: deps.platformQrLogin }),
+      ...(deps.platformHostLogin === undefined ? {} : { hostLogin: deps.platformHostLogin }),
     });
   }
   if (deps.localImport !== undefined) {

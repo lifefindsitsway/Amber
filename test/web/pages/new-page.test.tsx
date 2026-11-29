@@ -1829,6 +1829,7 @@ describe("NewPage bilibili login hint", () => {
         { platform: "xiaohongshu", credentialStatus: "missing", hasCredential: false },
         { platform: "douyin", credentialStatus: "missing", hasCredential: false },
       ],
+      methods: { hostLogin: [], browserCookies: ["youtube"], qrLogin: [] },
     },
   });
   const NONE = { credentialStatus: "missing", hasCredential: false };

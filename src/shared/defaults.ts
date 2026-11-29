@@ -475,6 +475,16 @@ export const TRASH_SWEEP_BATCH = 200;
 export const OUTBOUND_MAX_REDIRECTS = 5;
 /** Default lifetime of a QR login attempt when the platform gives no expiry. */
 export const QR_ATTEMPT_TTL_MS = 180000;
+/** Longest wait of one host-browser login attempt; it then ends as expired and the browser is closed. */
+export const HOST_BROWSER_LOGIN_TTL_MS = 600000;
+/** How often the server reads the host-browser profile's cookie store; also the client's status polling interval. */
+export const HOST_BROWSER_LOGIN_POLL_MS = 2000;
+/** Minimum interval between asking the platform whether a host-browser login is real (`checkCredential`). */
+export const HOST_BROWSER_LOGIN_CHECK_INTERVAL_MS = 10000;
+/** A host browser that exits within this time of launching counts as failed to launch. */
+export const HOST_BROWSER_LAUNCH_GRACE_MS = 3000;
+/** Wait after SIGTERM to the host browser's process group before SIGKILL. */
+export const HOST_BROWSER_TERMINATE_GRACE_MS = 5000;
 /** Seek accuracy tolerance of the local player. */
 export const PLAYER_SEEK_TOLERANCE_MS = 500;
 /** A playback position earlier than this is not remembered. */

@@ -47,7 +47,8 @@ export function Modal(props: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;
-  description?: string;
+  /** Under the title; usually a sentence, at times a short line with an icon (e.g. the site a login page is on). */
+  description?: ReactNode;
   children: ReactNode;
   /** Buttons that stay in view below a scrolling body. */
   footer?: ReactNode;

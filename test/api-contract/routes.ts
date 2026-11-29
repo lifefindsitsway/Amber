@@ -4,7 +4,10 @@ export type RunModeName = "server" | "local";
 export interface ApiRoute {
   method: "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE";
   path: string;
+  /** The modes that always register the route. */
   modes: readonly RunModeName[];
+  /** Further modes that register it only while the host-browser switch (`AMBER_HOST_BROWSER=1`) is in effect. */
+  withHostBrowser?: readonly RunModeName[];
 }
 
 const BOTH: readonly RunModeName[] = ["server", "local"];
@@ -14,7 +17,8 @@ const BOTH: readonly RunModeName[] = ["server", "local"];
  * multi-user server (password login and setup, uploads, media streaming to the browser, QR
  * login, storage quotas, administration); `local` routes exist only behind the desktop client
  * (local-file import, burn, media caching and relinking, save grants, the cache location,
- * browser cookie import, system activity and maintenance, backup).
+ * browser cookie import, system activity and maintenance, backup). The host-browser login and
+ * reading the host's browser exist in the server only while its host-browser switch is in effect.
  */
 export const API_ROUTES: readonly ApiRoute[] = [
   // auth
@@ -235,7 +239,10 @@ export const API_ROUTES: readonly ApiRoute[] = [
   { method: "POST", path: "/platform-accounts/bilibili/qr", modes: ["server"] },
   { method: "GET", path: "/platform-accounts/bilibili/qr/:attemptId", modes: ["server"] },
   { method: "PUT", path: "/platform-accounts/:platform/cookies", modes: BOTH },
-  { method: "POST", path: "/platform-accounts/youtube/import-browser", modes: ["local"] },
+  { method: "POST", path: "/platform-accounts/youtube/import-browser", modes: ["local"], withHostBrowser: ["server"] },
+  { method: "POST", path: "/platform-accounts/:platform/host-login", modes: [], withHostBrowser: ["server"] },
+  { method: "GET", path: "/platform-accounts/:platform/host-login/:attemptId", modes: [], withHostBrowser: ["server"] },
+  { method: "DELETE", path: "/platform-accounts/:platform/host-login/:attemptId", modes: [], withHostBrowser: ["server"] },
   { method: "DELETE", path: "/platform-accounts/:platform", modes: BOTH },
   { method: "POST", path: "/platform-accounts/:platform/check", modes: BOTH },
   // settings

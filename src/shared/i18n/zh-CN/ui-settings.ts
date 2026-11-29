@@ -362,17 +362,19 @@ export const settings = {
     },
     remove: "移除登录",
     removeConfirm: "移除 {{platform}} 的登录信息？已取得的字幕和缓存不受影响。",
-    importLabel: "导入 cookies",
     importHint: "粘贴浏览器导出的 cookies.txt（Netscape 格式）或整段 Cookie 请求头，只保留该平台域名下的 cookie；导入后页面不再显示内容。",
     importFile: "选择 cookies.txt 文件",
     importSubmit: "导入",
     serverTrust: "登录信息保存在当前 Amber 服务器，仅在信任该服务器管理员时导入",
+    /** Said wherever a login is handed over through the platform's own page or app. */
+    trust: "Amber 不会看到你的账号密码，只保存登录后的凭证，可以随时移除。",
     desktopLogin: {
       open: "登录",
     },
     browserImport: {
-      label: "从浏览器读取登录信息",
+      label: "浏览器",
       hint: "先在所选浏览器里登录 YouTube。推荐 Firefox；Chrome / Edge 在 Windows 上常因 cookie 加密而读取失败，请先完全退出浏览器再试，仍不行就在下方导入 cookies.txt。",
+      hostHint: "先在这台电脑上所选的浏览器里登录 YouTube；读取失败时可以在下方导入 cookies.txt。",
       notice: "读取时会临时导出该浏览器中所有网站的登录信息（cookie），只保留 YouTube 相关的部分并加密保存，其余随即删除。",
       read: "从浏览器读取",
       browser: {
@@ -383,14 +385,95 @@ export const settings = {
     },
     qr: {
       open: "扫码登录",
-      title: "扫码登录 B 站",
-      loading: "正在获取二维码…",
+      title: "B 站官方登录二维码",
+      instruction: "打开哔哩哔哩 App 扫码，在手机上确认登录",
       image: "B 站登录二维码",
-      pending: "请用哔哩哔哩 App 扫码",
+      pending: "等待扫码…",
       scanned: "已扫码，请在手机上确认",
       expired: "二维码已过期",
       refresh: "刷新二维码",
       confirmed: "登录成功",
+    },
+    /** The expanded panel: one row per way of logging in that the row's own button does not already offer. */
+    methods: {
+      heading: "登录方式",
+      qr: {
+        title: "使用哔哩哔哩 App 扫码",
+        description: "打开 App 扫一扫，在手机上确认",
+      },
+      official: {
+        title: {
+          bilibili: "在 B 站官网登录",
+          xiaohongshu: "在小红书官网登录",
+        },
+        description: {
+          bilibili: "扫码、密码或短信验证码登录",
+          xiaohongshu: "扫码或手机号验证码登录",
+        },
+        action: "打开登录窗口",
+      },
+      browser: {
+        title: "从浏览器读取",
+      },
+      /** Importing a cookies.txt file or a pasted cookie header by hand. */
+      manual: {
+        title: "导入 cookies.txt 或 Cookie 请求头",
+        description: "由浏览器扩展导出，或从开发者工具里复制",
+      },
+    },
+    /** The dialog shown while the platform's own login page is open in a separate window. */
+    officialLogin: {
+      opening: {
+        bilibili: "将在新窗口打开 B 站官网登录页，用你习惯的方式登录即可。",
+        xiaohongshu: "将在新窗口打开小红书官网登录页，用你习惯的方式登录即可。",
+      },
+      opened: {
+        bilibili: "已在新窗口打开 B 站官网登录页，用你习惯的方式登录即可。",
+        xiaohongshu: "已在新窗口打开小红书官网登录页，用你习惯的方式登录即可。",
+      },
+      siteLabel: "官网地址",
+      status: {
+        starting: "正在打开登录窗口…",
+        waiting: "正在等待登录…",
+        checking: {
+          bilibili: "正在向 B 站确认登录…",
+          xiaohongshu: "正在向小红书确认登录…",
+        },
+        saving: "登录成功，正在保存…",
+      },
+      note: "登录成功后窗口会自动关闭；也可以登录完成后直接关掉它。",
+      notConfirmed: {
+        bilibili: "B 站还没有确认这次登录，请在登录窗口里完成登录",
+        xiaohongshu: "小红书还没有确认这次登录，请在登录窗口里完成登录",
+      },
+      ended: {
+        closed: "登录窗口已关闭，没有完成登录",
+        expired: "等了太久没有完成登录，登录窗口已关闭",
+        cancelled: "这次登录已取消",
+        busy: "已经有一个官网登录窗口开着",
+        remote: "只能在运行 Amber 的这台电脑上打开官网登录窗口",
+        error: "没能打开登录窗口",
+      },
+      failed: {
+        no_browser: "这台电脑上没有找到 Chrome、Chromium 或 Edge",
+        no_display: "没有可用的图形桌面，无法打开浏览器窗口",
+        unsupported_os: "当前系统暂不支持打开官网登录窗口",
+        launch_failed: "浏览器启动后立即退出了",
+      },
+      hint: {
+        closed: "可以重新打开登录窗口，或改用其他方式",
+        expired: "重新打开后可以继续登录",
+        cancelled: "需要时重新打开即可",
+        busy: "先在那个窗口完成登录或把它关掉，再重试",
+        fallbackQr: "可以改用扫码登录，或导入 cookies",
+        fallbackCookies: "可以改用导入 cookies",
+      },
+      action: {
+        reopen: "重新打开",
+        useQr: "改用扫码登录",
+        useCookies: "导入 cookies",
+        otherWays: "改用其他方式",
+      },
     },
     lead: "登录后，Amber 能直接读取 B 站字幕，也能处理需要验证身份的视频；不登录也能处理大多数公开视频。",
     listLabel: "平台账号",
@@ -429,8 +512,8 @@ export const settings = {
     announce: "{{platform}}：{{state}}。{{detail}}",
     manage: "管理",
     moreWays: "更多登录方式",
-    otherWays: "其他方式",
     importLogin: "导入登录信息",
+    login: "登录",
     reimport: "重新导入",
     relogin: "重新登录",
     recheck: "重新检测",

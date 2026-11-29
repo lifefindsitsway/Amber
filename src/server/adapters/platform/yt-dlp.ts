@@ -29,7 +29,33 @@ export interface YtDlpOptions {
   env: Readonly<Record<string, string>>;
   /** The proxy route decision shared with outbound HTTP; absent, every run connects directly. */
   router?: NetworkRouter;
+  /**
+   * Added to the environment of `dumpBrowserCookies` only: what yt-dlp needs to find and
+   * decrypt a browser profile of a Linux desktop session (see `browserSessionEnv`).
+   */
+  browserSessionEnv?: Readonly<Record<string, string>>;
   newId?: () => string;
+}
+
+/**
+ * On Linux, Chrome-family browsers keep their profiles under the user's home and the key of
+ * their cookies in the desktop session's keyring, which yt-dlp reaches over D-Bus.
+ */
+const BROWSER_SESSION_ENV_NAMES = ["HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] as const;
+
+/**
+ * The desktop-session variables of `parent` that reading a Linux browser profile needs,
+ * those set and non-empty; never anything else, so no `AMBER_*` variable or secret.
+ */
+export function browserSessionEnv(parent: Readonly<Record<string, string | undefined>>): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const name of BROWSER_SESSION_ENV_NAMES) {
+    const value = parent[name];
+    if (value !== undefined && value !== "") {
+      env[name] = value;
+    }
+  }
+  return env;
 }
 
 export interface YtDlpRun {
@@ -270,7 +296,7 @@ export class YtDlp {
           {
             command: executable(this.options.binDir, "yt-dlp"),
             args: [...baseArgs(this.options, run.extractors), ...network.args, "--cookies", cookieFile, "--cookies-from-browser", run.browser],
-            env: network.env,
+            env: { ...network.env, ...this.options.browserSessionEnv },
             ...(run.timeoutMs === undefined ? {} : { timeoutMs: run.timeoutMs }),
           },
           { signal: run.signal },

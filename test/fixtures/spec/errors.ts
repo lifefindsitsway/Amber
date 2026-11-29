@@ -198,6 +198,10 @@ export const EXPECTED_REFINED_CODES = [
   { code: "network_proxy_failed.tls", detailsKeys: [], retryDisposition: "never", action: null },
   { code: "conflict.cover_fetch_busy", detailsKeys: ["retryAfterMs"], retryDisposition: null, action: null },
   { code: "conflict.cover_backfill_active", detailsKeys: [], retryDisposition: null, action: null },
+  { code: "conflict.host_browser_unavailable", detailsKeys: ["reason"], retryDisposition: null, action: null },
+  { code: "conflict.host_browser_busy", detailsKeys: [], retryDisposition: null, action: null },
+  { code: "conflict.login_not_confirmed", detailsKeys: [], retryDisposition: null, action: null },
+  { code: "forbidden.remote_client", detailsKeys: [], retryDisposition: null, action: null },
 ] as const;
 
 /** The reasons `invalid_request.cache_dir` may name; an unregistered reason shows the generic text. */

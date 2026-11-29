@@ -5,7 +5,13 @@ import { useTranslation } from "react-i18next";
 import { useSearchParams } from "react-router";
 import { z } from "zod";
 import { PLATFORM_COOKIE_BROWSER_DEFAULT, PLATFORM_LOGIN_RECHECK_MS } from "../../../shared/defaults.ts";
-import { platformAccountDtoSchema, platformCheckDtoSchema, type PlatformAccountDto } from "../../../shared/dto/platform-account.ts";
+import {
+  platformAccountDtoSchema,
+  platformCheckDtoSchema,
+  type PlatformAccountDto,
+  type PlatformAccountListDto,
+  type PlatformLoginMethodsDto,
+} from "../../../shared/dto/platform-account.ts";
 import { COOKIE_BROWSERS } from "../../../shared/dto/settings.ts";
 import { PLATFORMS, type Platform, type PlatformAccountStatus } from "../../../shared/enums.ts";
 import type { zhCN } from "../../../shared/i18n/zh-CN/index.ts";
@@ -15,14 +21,15 @@ import { queryKeys, usePatchSettings, usePlatformAccounts, useSettings, useVersi
 import { clearBilibiliPlayerSession, openBilibiliLogin } from "../../desktop/bridge.ts";
 import { useDesktop } from "../../desktop/use-desktop.ts";
 import { formatDateTime } from "../../format.ts";
-import { Button, buttonClass } from "../../ui/button.tsx";
+import { Button, buttonClass, FOCUS_RING } from "../../ui/button.tsx";
 import { Skeleton } from "../../ui/feedback.tsx";
 import { FilePicker } from "../../ui/file-picker.tsx";
 import { NativeSelect } from "../../ui/native-select.tsx";
-import { Callout, FieldHint, TEXT_ACTION_CLASS } from "../../ui/notice.tsx";
+import { Callout, FieldHint } from "../../ui/notice.tsx";
 import { PlatformIcon } from "../../ui/platform-icons/platform-icon.tsx";
 import { TextArea } from "../../ui/text-field.tsx";
-import { QrLoginButton } from "./qr-login-dialog.tsx";
+import { officialLoginVia, useOfficialLogin, type OfficialLoginPlatform } from "./host-login-dialog.tsx";
+import { useQrLogin } from "./qr-login-dialog.tsx";
 import { ConfirmButton, describedBy, fieldHintId, RequestError } from "./settings-ui.tsx";
 
 /** Rows in the order of what a login gains: subtitles first, then verification, then fallbacks. */
@@ -42,17 +49,23 @@ function focusedPlatform(value: string | null): LoginPlatform | undefined {
 }
 
 /**
- * How strongly each platform asks for a login when it has none, following what the login gains:
- * a bilibili login is what makes its subtitles readable, so its entry is the page's one main
- * button; YouTube's is a plain button; Xiaohongshu's, only a fallback, is a text action.
+ * How each row offers a login when it has none. Every entry looks the same, an outlined
+ * button of one size, so the three rows read as one list; what a login gains is said by the
+ * row's second line. `direct`: the button starts bilibili's login at once (its subtitles
+ * depend on it) and the chevron beside it opens the other ways; `panel`: the button opens the
+ * row's panel of ways.
  */
-const PROMINENCE: Readonly<Record<LoginPlatform, "main" | "secondary" | "text">> = {
-  bilibili: "main",
-  youtube: "secondary",
-  xiaohongshu: "text",
+const PROMINENCE: Readonly<Record<LoginPlatform, "direct" | "panel">> = {
+  bilibili: "direct",
+  youtube: "panel",
+  xiaohongshu: "panel",
 };
 
-/** Said above a platform's import form when a logged-in visit carries a risk to the account. */
+function isOfficialLoginPlatform(platform: LoginPlatform): platform is OfficialLoginPlatform {
+  return platform === "bilibili" || platform === "xiaohongshu";
+}
+
+/** Said at the top of a platform's panel, before any way in, when a logged-in visit carries a risk to the account. */
 const IMPORT_RISK: Readonly<Partial<Record<LoginPlatform, "xiaohongshuRisk">>> = {
   xiaohongshu: "xiaohongshuRisk",
 };
@@ -111,6 +124,7 @@ export function PlatformAccountsSection() {
               key={platform}
               platform={platform}
               account={list.find((item) => item.platform === platform) ?? { platform, credentialStatus: "missing", hasCredential: false }}
+              methods={accounts.data.methods}
               server={server}
               desktop={desktop}
               expanded={expanded === platform}
@@ -279,9 +293,16 @@ function useAnnouncement(text: string): string {
   return live;
 }
 
+/** A way of logging in offered in a row's panel, in the order they are listed. */
+type Way = "official" | "qr" | "browser" | "cookies";
+
+/** What the row's own main button does for a platform that has one (bilibili). */
+type MainWay = "window" | "official" | "qr";
+
 function LoginRow(props: {
   platform: LoginPlatform;
   account: PlatformAccountDto;
+  methods: PlatformLoginMethodsDto;
   server: boolean;
   desktop: boolean;
   expanded: boolean;
@@ -290,15 +311,20 @@ function LoginRow(props: {
   const { t, i18n } = useTranslation();
   const client = useApi();
   const queryClient = useQueryClient();
-  const { account, platform, server, desktop, expanded, onExpandedChange } = props;
+  const { account, platform, methods, server, desktop, expanded, onExpandedChange } = props;
   const label = t(`common.source.${platform}`);
   const path = `/api/platform-accounts/${platform}`;
   const toggleId = `account-toggle-${platform}`;
   const panelId = `account-panel-${platform}`;
   const nameId = `account-name-${platform}`;
+  const trustId = `account-trust-${platform}`;
+  const riskId = `cookies-${platform}-risk`;
   const panelRef = useRef<HTMLDivElement>(null);
   const restoreFocus = useRef(false);
+  /** Set when the cookie form was asked for from a dialog: focus goes to its field once it shows. */
+  const focusCookies = useRef(false);
   const [lastCheck, setLastCheck] = useState<PlatformAccountStatus | undefined>(undefined);
+  const [cookiesOpen, setCookiesOpen] = useState(false);
   const refresh = () => queryClient.invalidateQueries({ queryKey: queryKeys.platformAccounts });
   const collapse = () => {
     restoreFocus.current = true;
@@ -318,6 +344,16 @@ function LoginRow(props: {
     if (expanded) collapse();
     await refresh();
     check.mutate();
+  };
+  /**
+   * A login stored through the platform's own page was checked before it was stored; only one
+   * the platform could not answer for is left unconfirmed, and that one is confirmed now.
+   */
+  const storedFromLoginPage = async () => {
+    setLastCheck(undefined);
+    await refresh();
+    const stored = queryClient.getQueryData<PlatformAccountListDto>(queryKeys.platformAccounts)?.accounts.find((item) => item.platform === platform);
+    if (stored?.credentialStatus === "configured" && (stored.status ?? "unknown") === "unknown") check.mutate();
   };
   const remove = useMutation({
     mutationFn: () => client.delete(path, z.undefined()),
@@ -348,6 +384,39 @@ function LoginRow(props: {
     },
   });
 
+  const officialPlatform = isOfficialLoginPlatform(platform) ? platform : undefined;
+  const officialVia = officialPlatform === undefined ? undefined : officialLoginVia(officialPlatform, desktop, methods.hostLogin);
+  const qrOffered = methods.qrLogin.includes(platform);
+  const mainWay: MainWay | undefined =
+    PROMINENCE[platform] !== "direct" ? undefined : desktop && platform === "bilibili" ? "window" : officialVia !== undefined ? "official" : qrOffered ? "qr" : undefined;
+  const ways: Way[] = [
+    ...(officialVia !== undefined && mainWay !== "official" ? (["official"] as const) : []),
+    ...(qrOffered && mainWay !== "qr" ? (["qr"] as const) : []),
+    ...(methods.browserCookies.includes(platform) ? (["browser"] as const) : []),
+    "cookies",
+  ];
+
+  const qr = useQrLogin(() => {
+    setLastCheck(undefined);
+    if (expanded) collapse();
+  });
+  /** Opens the cookie form in this row's panel and puts the cursor in it. */
+  const revealCookies = () => {
+    focusCookies.current = true;
+    setCookiesOpen(true);
+    if (!expanded) onExpandedChange(true);
+  };
+  const official = useOfficialLogin({
+    platform: officialPlatform,
+    via: officialVia,
+    onStored: storedFromLoginPage,
+    onSettled: () => {
+      if (expanded) collapse();
+    },
+    onUseQr: qrOffered ? qr.start : undefined,
+    onUseCookies: revealCookies,
+  });
+
   // Opening the page confirms a stale or unconfirmed login once; later renders never repeat it.
   const autoChecked = useRef(false);
   useEffect(() => {
@@ -356,10 +425,23 @@ function LoginRow(props: {
     if (needsCheck(account, Date.now())) check.mutate();
   }, [account, check]);
 
-  // Focus follows the panel: into its first action when it opens, back to the toggle when it closes.
+  const { rendered, open } = useCollapse(expanded);
+  // A panel that closed starts again with its cookie form folded.
+  useEffect(() => {
+    if (!rendered) setCookiesOpen(false);
+  }, [rendered]);
+
+  // Focus follows the panel: into its first action when it opens (or into the cookie field when
+  // that was asked for), back to the toggle when it closes.
   const wasExpanded = useRef(false);
   useEffect(() => {
-    if (expanded && !wasExpanded.current) {
+    if (focusCookies.current) {
+      const field = document.getElementById(`cookies-${platform}`);
+      if (field !== null) {
+        focusCookies.current = false;
+        field.focus();
+      }
+    } else if (expanded && !wasExpanded.current) {
       panelRef.current?.querySelector<HTMLElement>(FOCUSABLE)?.focus();
     }
     if (!expanded && restoreFocus.current) {
@@ -372,8 +454,6 @@ function LoginRow(props: {
   const state = stateOf(account);
   const checking = check.isPending;
   const loggedIn = state === "valid" || state === "unknown";
-  const bilibiliLogin = platform === "bilibili" ? (server ? "qr" : desktop ? "window" : undefined) : undefined;
-  const hasOtherMethod = bilibiliLogin !== undefined || (platform === "youtube" && desktop);
   const time = account.checkedAt === undefined ? undefined : formatDateTime(account.checkedAt, i18n.language);
   const detail =
     state === "none"
@@ -390,32 +470,39 @@ function LoginRow(props: {
   const stateText = t(`settings.platformAccounts.state.${checking ? "checking" : state}`);
   const dot: DotLook = checking ? "hollow-muted" : state === "valid" ? "solid-ok" : state === "expired" || state === "unavailable" ? "solid-danger" : "hollow-muted";
   const announcement = useAnnouncement(t("settings.platformAccounts.announce", { platform: label, state: stateText, detail }));
-  const { rendered, open } = useCollapse(expanded);
 
-  const loginButton = (variant: "primary" | "secondary", text: string) =>
-    bilibiliLogin === "qr" ? (
-      <QrLoginButton
-        variant={variant}
-        label={text}
-        onConfirmed={() => {
-          setLastCheck(undefined);
-          if (expanded) collapse();
-        }}
-      />
-    ) : bilibiliLogin === "window" ? (
-      <Button size="sm" variant={variant} loading={login.isPending} onClick={() => login.mutate()} data-testid="bilibili-login">
+  /** `joined`: the left half of the row's split button, its chevron half being the toggle. */
+  const mainButton = (text: string, joined = false) => {
+    const className = joined ? "rounded-r-none!" : "";
+    return mainWay === "qr" ? (
+      <Button size="sm" className={className} onClick={qr.start} data-testid={`qr-login-${platform}`}>
+        {text}
+      </Button>
+    ) : mainWay === "official" ? (
+      <Button size="sm" className={className} onClick={official.start} data-testid={`official-login-${platform}`}>
+        {text}
+      </Button>
+    ) : mainWay === "window" ? (
+      <Button size="sm" className={className} loading={login.isPending} onClick={() => login.mutate()} data-testid="bilibili-login">
         {text}
       </Button>
     ) : null;
+  };
 
-  const look = loggedIn ? "secondary" : PROMINENCE[platform] === "main" ? "icon" : PROMINENCE[platform];
+  // Beside a direct login button the toggle is the chevron half of one outlined split button, so
+  // its outline matches the other rows' single buttons; otherwise it is the row's button.
+  const look = !loggedIn && mainWay !== undefined ? "split" : "single";
+  // Without a main button, the toggle is named after the first way its panel offers.
+  const lead = ways[0];
   const toggleText = loggedIn
     ? t("settings.platformAccounts.manage")
     : state !== "none"
-      ? t("settings.platformAccounts.reimport")
-      : platform === "youtube" && desktop
+      ? t(officialVia !== undefined ? "settings.platformAccounts.relogin" : "settings.platformAccounts.reimport")
+      : lead === "browser"
         ? t("settings.platformAccounts.browserImport.read")
-        : t("settings.platformAccounts.importLogin");
+        : lead === "official"
+          ? t("settings.platformAccounts.login")
+          : t("settings.platformAccounts.importLogin");
   // One element whatever the state, so focus stays on it when the row's state changes.
   const toggle = (
     <button
@@ -424,16 +511,12 @@ function LoginRow(props: {
       data-testid={toggleId}
       aria-expanded={expanded}
       aria-controls={panelId}
-      aria-label={look === "icon" ? t("settings.platformAccounts.moreWays") : undefined}
-      className={
-        look === "text"
-          ? `inline-flex items-center gap-1 text-xs font-medium ${TEXT_ACTION_CLASS}`
-          : `${buttonClass(look === "icon" ? "ghost" : "secondary", "sm")} ${look === "icon" ? "w-7 px-0!" : ""}`
-      }
+      aria-label={look === "split" ? t("settings.platformAccounts.moreWays") : undefined}
+      className={`${buttonClass("secondary", "sm")} ${look === "split" ? "-ml-px w-8 rounded-l-none! px-0!" : ""}`}
       onClick={() => onExpandedChange(!expanded)}
     >
-      {look === "icon" ? null : toggleText}
-      <ChevronDown size={look === "icon" ? 14 : 12} aria-hidden="true" className={`transition-transform duration-150 motion-reduce:transition-none ${expanded ? "rotate-180" : ""}`} />
+      {look === "split" ? null : toggleText}
+      <ChevronDown size={12} aria-hidden="true" className={`transition-transform duration-150 motion-reduce:transition-none ${expanded ? "rotate-180" : ""}`} />
     </button>
   );
 
@@ -453,6 +536,8 @@ function LoginRow(props: {
     </>
   );
   const hasRowErrors = (!expanded && check.error !== null) || (!loginInPanel && login.error !== null);
+  const risk = IMPORT_RISK[platform];
+  const describedByNotices = describedBy(server && trustId, risk !== undefined && riskId);
 
   return (
     <li data-testid={`account-row-${platform}`} onKeyDown={onKeyDown}>
@@ -460,8 +545,14 @@ function LoginRow(props: {
         <RowText platform={platform} nameId={nameId} detail={detail} />
         <div className={ROW_ASIDE}>
           <StatusMark dot={dot} text={stateText} testId={`account-${platform}`} state={checking ? "checking" : state} />
-          {loggedIn ? null : loginButton("primary", state === "none" ? t(bilibiliLogin === "qr" ? "settings.platformAccounts.qr.open" : "settings.platformAccounts.desktopLogin.open") : t("settings.platformAccounts.relogin"))}
-          {toggle}
+          {look === "split" ? (
+            <span className="inline-flex">
+              {mainButton(state === "none" ? t(mainWay === "qr" ? "settings.platformAccounts.qr.open" : "settings.platformAccounts.desktopLogin.open") : t("settings.platformAccounts.relogin"), true)}
+              {toggle}
+            </span>
+          ) : (
+            toggle
+          )}
         </div>
       </div>
       <span className="sr-only" aria-live="polite" aria-atomic="true" data-testid={`account-live-${platform}`}>
@@ -479,20 +570,25 @@ function LoginRow(props: {
       >
         <div className="min-h-0 overflow-hidden">
           {rendered ? (
-            <div ref={panelRef} className={`${TEXT_COLUMN_INSET} mb-3 flex flex-col gap-4 rounded-md bg-panel p-3`}>
+            <div ref={panelRef} className={`${TEXT_COLUMN_INSET} mb-3 flex flex-col gap-3 rounded-md bg-panel p-3`}>
+              {/* Read before any way in is taken: where the login is kept, and what using it may cost the account. */}
               {server ? (
-                // Read before handing over a login: it is kept on this server, under its administrator.
-                <Callout tone="info" density="compact" id={`account-trust-${platform}`} testId="cookies-trust-hint">
+                <Callout tone="info" density="compact" id={trustId} testId="cookies-trust-hint">
                   {t("settings.platformAccounts.serverTrust")}
                 </Callout>
               ) : null}
+              {risk === undefined ? null : (
+                <Callout tone="warn" density="compact" id={riskId} testId={`${platform}-import-risk`}>
+                  {t(`settings.platformAccounts.${risk}`)}
+                </Callout>
+              )}
               {account.hasCredential ? (
-                <div>
+                <div data-testid={`account-manage-${platform}`}>
                   <div className="flex flex-wrap items-center gap-2">
                     <Button size="sm" loading={checking} onClick={() => check.mutate()} data-testid={`account-recheck-${platform}`}>
                       {t("settings.platformAccounts.recheck")}
                     </Button>
-                    {loginInPanel ? loginButton("secondary", t("settings.platformAccounts.relogin")) : null}
+                    {loginInPanel ? mainButton(t("settings.platformAccounts.relogin")) : null}
                     <ConfirmButton
                       label={t("settings.platformAccounts.remove")}
                       confirmLabel={t("settings.platformAccounts.remove")}
@@ -508,57 +604,91 @@ function LoginRow(props: {
                   {loginInPanel ? <RequestError error={login.error} /> : null}
                 </div>
               ) : null}
-              {platform === "youtube" && desktop ? <BrowserImport onImported={saved} /> : null}
-              {hasOtherMethod ? (
-                <OtherWays>
-                  <CookiesImport platform={platform} trustId={server ? `account-trust-${platform}` : undefined} onImported={saved} />
-                </OtherWays>
-              ) : (
-                <CookiesImport platform={platform} trustId={server ? `account-trust-${platform}` : undefined} onImported={saved} />
-              )}
+              <div className={account.hasCredential ? "border-t border-line pt-3" : undefined}>
+                <p id={`account-ways-${platform}`} className="mb-1 text-xs font-medium text-muted">
+                  {t("settings.platformAccounts.methods.heading")}
+                </p>
+                <ul aria-labelledby={`account-ways-${platform}`} className="divide-y divide-line" data-testid={`account-ways-${platform}`}>
+                  {ways.map((way) =>
+                    way === "official" && officialPlatform !== undefined ? (
+                      <WayRow
+                        key={way}
+                        id={`way-official-${platform}`}
+                        title={t(`settings.platformAccounts.methods.official.title.${officialPlatform}`)}
+                        description={t(`settings.platformAccounts.methods.official.description.${officialPlatform}`)}
+                        testId={`way-official-${platform}`}
+                      >
+                        <Button size="sm" onClick={official.start} aria-describedby={describedBy(`way-official-${platform}-description`, describedByNotices)} data-testid={`official-login-${platform}`}>
+                          {t("settings.platformAccounts.methods.official.action")}
+                        </Button>
+                      </WayRow>
+                    ) : way === "qr" ? (
+                      <WayRow
+                        key={way}
+                        id={`way-qr-${platform}`}
+                        title={t("settings.platformAccounts.methods.qr.title")}
+                        description={t("settings.platformAccounts.methods.qr.description")}
+                        testId={`way-qr-${platform}`}
+                      >
+                        <Button size="sm" onClick={qr.start} aria-describedby={describedBy(`way-qr-${platform}-description`, describedByNotices)} data-testid={`qr-login-${platform}`}>
+                          {t("settings.platformAccounts.qr.open")}
+                        </Button>
+                      </WayRow>
+                    ) : way === "browser" ? (
+                      <BrowserImport key={way} desktop={desktop} onImported={saved} />
+                    ) : (
+                      <CookiesWay
+                        key={way}
+                        platform={platform}
+                        open={cookiesOpen}
+                        onOpenChange={setCookiesOpen}
+                        describedBy={describedByNotices}
+                        onImported={saved}
+                      />
+                    ),
+                  )}
+                </ul>
+              </div>
             </div>
           ) : null}
         </div>
       </div>
+      {qr.dialog}
+      {official.dialog}
     </li>
   );
 }
 
-/** The less common ways in (a cookies.txt import), grouped under their own small heading. */
-function OtherWays(props: { children: ReactNode }) {
-  const { t } = useTranslation();
-  return (
-    <div role="group" aria-label={t("settings.platformAccounts.otherWays")} data-testid="account-other-ways">
-      <p className="mb-2 text-xs font-medium text-muted" aria-hidden="true">
-        {t("settings.platformAccounts.otherWays")}
-      </p>
-      {props.children}
-    </div>
-  );
-}
+/** Below this list width a way's action moves under its text: the panel is the text column's width. */
+const WAY_ROW = "flex flex-col gap-2 @min-[560px]:flex-row @min-[560px]:items-center @min-[560px]:justify-between @min-[560px]:gap-4";
+const WAY_ITEM = "py-3 first:pt-1.5 last:pb-0.5";
 
-/** A label, its control and the hint under it, without the outer spacing of a settings form. */
-function PanelField(props: { label: string; htmlFor: string; hint: string; children: ReactNode }) {
+/** One way of logging in: what it is and what it takes on the left, its action on the right. */
+function WayRow(props: { id: string; title: string; description: string; testId: string; descriptionTestId?: string; children: ReactNode; after?: ReactNode }) {
   return (
-    <div>
-      <label className="mb-1 block text-xs font-medium text-muted" htmlFor={props.htmlFor}>
-        {props.label}
-      </label>
-      {props.children}
-      <FieldHint id={fieldHintId(props.htmlFor)} className="mt-1.5">
-        {props.hint}
-      </FieldHint>
-    </div>
+    <li className={WAY_ITEM} data-testid={props.testId}>
+      <div className={WAY_ROW}>
+        <div className="min-w-0">
+          <p className="text-sm font-medium">{props.title}</p>
+          <p id={`${props.id}-description`} className="text-note text-muted" data-testid={props.descriptionTestId}>
+            {props.description}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 @min-[560px]:shrink-0 @min-[560px]:justify-end">{props.children}</div>
+      </div>
+      {props.after}
+    </li>
   );
 }
 
 type CookieBrowser = (typeof COOKIE_BROWSERS)[number];
 
 /**
- * Desktop client: reads the YouTube login of a browser on this computer.
- * The chosen browser is remembered as the user's `platformCookieBrowser`.
+ * Reads the YouTube login of a browser on the computer running Amber (the desktop client's own,
+ * or the server's when it is opened on that machine). The chosen browser is remembered as the
+ * user's `platformCookieBrowser`.
  */
-function BrowserImport(props: { onImported: () => Promise<void> }) {
+function BrowserImport(props: { desktop: boolean; onImported: () => Promise<void> }) {
   const { t } = useTranslation();
   const client = useApi();
   const settings = useSettings();
@@ -569,37 +699,80 @@ function BrowserImport(props: { onImported: () => Promise<void> }) {
     mutationFn: () => client.post("/api/platform-accounts/youtube/import-browser", platformAccountDtoSchema, { body: { browser } }),
     onSuccess: () => props.onImported(),
   });
+  // The notice is the way's own description: reading a browser exports every site's cookies for a moment.
   return (
-    <PanelField label={t("settings.platformAccounts.browserImport.label")} hint={t("settings.platformAccounts.browserImport.hint")} htmlFor="cookie-browser">
-      {/* Read before reading a browser: it exports every site's cookies for a moment. */}
-      <Callout tone="info" density="compact" className="mb-2" id="cookie-browser-notice" testId="browser-import-notice">
-        {t("settings.platformAccounts.browserImport.notice")}
-      </Callout>
-      <div className="flex flex-wrap items-center gap-2">
-        <NativeSelect
-          id="cookie-browser"
-          className="w-40"
-          aria-describedby={describedBy("cookie-browser-notice", fieldHintId("cookie-browser"))}
-          value={browser}
-          onChange={(event) => {
-            const next = event.target.value as CookieBrowser;
-            setChosen(next);
-            patchSettings.mutate({ platformCookieBrowser: next });
-          }}
-        >
-          {COOKIE_BROWSERS.map((item) => (
-            <option key={item} value={item}>
-              {t(`settings.platformAccounts.browserImport.browser.${item}`)}
-            </option>
-          ))}
-        </NativeSelect>
-        <Button size="sm" loading={read.isPending} onClick={() => read.mutate()} data-testid="browser-import">
-          {t("settings.platformAccounts.browserImportSubmit")}
-        </Button>
+    <WayRow
+      id="cookie-browser"
+      title={t("settings.platformAccounts.methods.browser.title")}
+      description={t("settings.platformAccounts.browserImport.notice")}
+      testId="way-browser-youtube"
+      descriptionTestId="browser-import-notice"
+      after={
+        <>
+          <FieldHint id={fieldHintId("cookie-browser")} className="mt-2">
+            {t(`settings.platformAccounts.browserImport.${props.desktop ? "hint" : "hostHint"}`)}
+          </FieldHint>
+          <RequestError error={read.error} />
+          <RequestError error={patchSettings.error} />
+        </>
+      }
+    >
+      <NativeSelect
+        id="cookie-browser"
+        size="sm"
+        className="w-28"
+        aria-label={t("settings.platformAccounts.browserImport.label")}
+        aria-describedby={describedBy("cookie-browser-description", fieldHintId("cookie-browser"))}
+        value={browser}
+        onChange={(event) => {
+          const next = event.target.value as CookieBrowser;
+          setChosen(next);
+          patchSettings.mutate({ platformCookieBrowser: next });
+        }}
+      >
+        {COOKIE_BROWSERS.map((item) => (
+          <option key={item} value={item}>
+            {t(`settings.platformAccounts.browserImport.browser.${item}`)}
+          </option>
+        ))}
+      </NativeSelect>
+      <Button size="sm" loading={read.isPending} onClick={() => read.mutate()} data-testid="browser-import">
+        {t("settings.platformAccounts.browserImportSubmit")}
+      </Button>
+    </WayRow>
+  );
+}
+
+/**
+ * The least common way in, last in the list and folded: a pasted cookie header or a cookies.txt
+ * file. The form only exists while unfolded.
+ */
+function CookiesWay(props: { platform: LoginPlatform; open: boolean; onOpenChange: (open: boolean) => void; describedBy: string | undefined; onImported: () => Promise<void> }) {
+  const { t } = useTranslation();
+  const titleId = `cookies-${props.platform}-title`;
+  const formId = `cookies-${props.platform}-form`;
+  return (
+    <li className={WAY_ITEM} data-testid="account-other-ways">
+      <button
+        type="button"
+        aria-expanded={props.open}
+        aria-controls={formId}
+        className={`-mx-2 -my-1.5 flex w-[calc(100%+1rem)] items-center justify-between gap-4 rounded-md px-2 py-1.5 text-left hover:bg-sunken ${FOCUS_RING}`}
+        onClick={() => props.onOpenChange(!props.open)}
+        data-testid={`cookies-disclosure-${props.platform}`}
+      >
+        <span className="min-w-0">
+          <span id={titleId} className="block text-sm font-medium">
+            {t("settings.platformAccounts.methods.manual.title")}
+          </span>
+          <span className="block text-note text-muted">{t("settings.platformAccounts.methods.manual.description")}</span>
+        </span>
+        <ChevronDown size={16} aria-hidden="true" className={`shrink-0 text-muted transition-transform duration-150 motion-reduce:transition-none ${props.open ? "rotate-180" : ""}`} />
+      </button>
+      <div id={formId} hidden={!props.open} className="pt-3">
+        {props.open ? <CookiesImport platform={props.platform} labelledBy={titleId} describedBy={props.describedBy} onImported={props.onImported} /> : null}
       </div>
-      <RequestError error={read.error} />
-      <RequestError error={patchSettings.error} />
-    </PanelField>
+    </li>
   );
 }
 
@@ -607,13 +780,11 @@ function BrowserImport(props: { onImported: () => Promise<void> }) {
  * Write-only cookie entry: pasted text or a cookies.txt read in the page; the field is
  * cleared once handed over and nothing is ever read back.
  */
-function CookiesImport(props: { platform: LoginPlatform; trustId: string | undefined; onImported: () => Promise<void> }) {
+function CookiesImport(props: { platform: LoginPlatform; labelledBy: string; describedBy: string | undefined; onImported: () => Promise<void> }) {
   const { t } = useTranslation();
   const client = useApi();
   const [value, setValue] = useState("");
   const id = `cookies-${props.platform}`;
-  const risk = IMPORT_RISK[props.platform];
-  const riskId = `${id}-risk`;
   const put = useMutation({
     mutationFn: (text: string) => client.put(`/api/platform-accounts/${props.platform}/cookies`, platformAccountDtoSchema, { body: { value: text } }),
     onSuccess: () => {
@@ -621,53 +792,47 @@ function CookiesImport(props: { platform: LoginPlatform; trustId: string | undef
       return props.onImported();
     },
   });
-  // The risk is said above the whole form, label included, so the label stays next to its field.
   return (
-    <>
-      {risk === undefined ? null : (
-        <Callout tone="warn" density="compact" className="mb-2" id={riskId} testId={`${props.platform}-import-risk`}>
-          {t(`settings.platformAccounts.${risk}`)}
-        </Callout>
-      )}
-      <PanelField label={t("settings.platformAccounts.importLabel")} hint={t("settings.platformAccounts.importHint")} htmlFor={id}>
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (value.trim() !== "") {
-              put.mutate(value);
-            }
+    <form
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (value.trim() !== "") {
+          put.mutate(value);
+        }
+      }}
+    >
+      <TextArea
+        id={id}
+        rows={4}
+        size="sm"
+        autoComplete="off"
+        spellCheck={false}
+        className="w-full font-mono"
+        aria-labelledby={props.labelledBy}
+        aria-describedby={describedBy(props.describedBy, fieldHintId(id))}
+        value={value}
+        onChange={(event) => setValue(event.target.value)}
+      />
+      <FieldHint id={fieldHintId(id)} className="mt-1.5">
+        {t("settings.platformAccounts.importHint")}
+      </FieldHint>
+      <div className="mt-2 flex flex-wrap items-center gap-2">
+        <FilePicker
+          accept=".txt,text/plain"
+          fileName={undefined}
+          size="sm"
+          hideName
+          buttonLabel={t("settings.platformAccounts.importFile")}
+          onFile={(file) => {
+            if (file !== undefined) void file.text().then(setValue);
           }}
-        >
-          <TextArea
-            id={id}
-            rows={4}
-            size="sm"
-            autoComplete="off"
-            spellCheck={false}
-            className="w-full font-mono"
-            aria-describedby={describedBy(risk !== undefined && riskId, props.trustId, fieldHintId(id))}
-            value={value}
-            onChange={(event) => setValue(event.target.value)}
-          />
-          <div className="mt-2 flex flex-wrap items-center gap-2">
-            <FilePicker
-              accept=".txt,text/plain"
-              fileName={undefined}
-              size="sm"
-              hideName
-              buttonLabel={t("settings.platformAccounts.importFile")}
-              onFile={(file) => {
-                if (file !== undefined) void file.text().then(setValue);
-              }}
-            />
-            {/* Outlined like every other entry on this page: the page's one brand-coloured button is the bilibili login. */}
-            <Button type="submit" size="sm" loading={put.isPending} disabled={value.trim() === ""}>
-              {t("settings.platformAccounts.importSubmit")}
-            </Button>
-          </div>
-        </form>
-        <RequestError error={put.error} />
-      </PanelField>
-    </>
+        />
+        {/* Outlined like every other entry on this page: the page's one brand-coloured button is the bilibili login. */}
+        <Button type="submit" size="sm" loading={put.isPending} disabled={value.trim() === ""}>
+          {t("settings.platformAccounts.importSubmit")}
+        </Button>
+      </div>
+      <RequestError error={put.error} />
+    </form>
   );
 }

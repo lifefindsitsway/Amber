@@ -10,6 +10,7 @@ import { ScriptedHttp, signal, type ScriptedResponse } from "../../fixtures/plat
 import { BOB, createHarness, gate, LOCAL, type Harness } from "../../fixtures/pipeline/harness.ts";
 import { countRows } from "../../tools/sqlite.ts";
 
+const NO_METHODS = { hostLogin: [], browserCookies: [], qrLogin: [] };
 const open: Harness[] = [];
 afterEach(async () => {
   for (const created of open.splice(0)) await created.close();
@@ -76,7 +77,7 @@ describe("PlatformQrLoginService", () => {
     expect(accountOf(s.h)).toMatchObject({ status: "valid", checkedAt: expect.any(Number) });
     const stored = await s.h.platformAccounts.credentialFor(LOCAL.userId, "bilibili")?.cookies();
     expect(parseNetscapeCookies(stored ?? "").map((cookie) => cookie.name)).toContain("SESSDATA");
-    expect(s.h.platformAccounts.list(LOCAL).accounts[0]).toMatchObject({ hasCredential: true, status: "valid" });
+    expect(s.h.platformAccounts.list(LOCAL, NO_METHODS).accounts[0]).toMatchObject({ hasCredential: true, status: "valid" });
 
     // Over: answered from memory, the platform is never asked again.
     s.tick();

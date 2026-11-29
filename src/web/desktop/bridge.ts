@@ -95,6 +95,27 @@ export function openBilibiliLogin(): Promise<{ cookies: string } | null> {
 }
 
 /**
+ * Opens the isolated xiaohongshu login window and resolves with the first candidate login
+ * (the site's session cookie appeared or changed) as Netscape cookies, or `null` when the user
+ * closed the window first. The window stays open: the caller hands the text to
+ * `PUT /api/platform-accounts/xiaohongshu/cookies` with `confirm: true`, then either closes
+ * the window (stored) or waits for the next candidate (the platform did not confirm it).
+ */
+export function openXiaohongshuLogin(): Promise<{ cookies: string } | null> {
+  return invoke<{ cookies: string } | null>("xiaohongshu_login_open");
+}
+
+/** The next candidate login of the open xiaohongshu window, or `null` once the user closes it. */
+export function waitXiaohongshuLogin(): Promise<{ cookies: string } | null> {
+  return invoke<{ cookies: string } | null>("xiaohongshu_login_wait");
+}
+
+/** Closes the xiaohongshu login window, if open, and discards its session. */
+export function closeXiaohongshuLogin(): Promise<void> {
+  return invoke<void>("xiaohongshu_login_close");
+}
+
+/**
  * Removes the bilibili cookies the shell gave the main WebView for the player iframe,
  * once the bilibili account is removed, all credentials are reset or a
  * fresh login could not be stored. Callers ignore a failure; the shell logs it.

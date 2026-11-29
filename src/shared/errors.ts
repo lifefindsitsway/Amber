@@ -403,6 +403,14 @@ export const REFINED_ERROR_CODE_REGISTRY = {
   "unauthenticated.file_grant": {},
   "forbidden.account_suspended": {},
   "forbidden.must_change_password": {},
+  // Host-browser login and reading the host's browser accept same-machine requests only.
+  "forbidden.remote_client": {},
+  // `reason`: no_browser, no_display, unsupported_os or launch_failed.
+  "conflict.host_browser_unavailable": { detailsKeys: ["reason"] },
+  // The instance already has a host-browser login window open.
+  "conflict.host_browser_busy": {},
+  // `PUT cookies` with `confirm`: the platform treats the login as not logged in; nothing was stored.
+  "conflict.login_not_confirmed": {},
   "network_blocked_by_policy.private_address": {},
   "network_blocked_by_policy.redirect": {},
   "network_blocked_by_policy.dns_rebinding": {},

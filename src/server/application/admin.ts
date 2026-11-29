@@ -48,6 +48,11 @@ export interface AdminServiceOptions {
   rotation: MasterKeyRotation;
   /** In-memory cover backfill jobs: a deleted user's is abandoned and forgotten with the rest of their work. */
   coverBackfill?: { discardOwner(ownerUserId: string): Promise<void> };
+  /**
+   * Platform logins in progress (the login coordinator): a suspended or deleted user's end and
+   * can no longer store anything, and so does everyone's when every credential is reset.
+   */
+  platformLogins?: { cancelOwner(ownerUserId: string): void; cancelAll(): void };
   logger: Logger;
   /** `USER_DELETE_DRAIN_TIMEOUT_MS` unless a test shortens it. */
   drainTimeoutMs?: number;
@@ -172,6 +177,9 @@ export class AdminService {
       return { dto: toDto(scope, next), revoked: suspended ? scope.sessions.revokeAllOf(userId, this.now()) : [] };
     });
     this.options.revocations.add(revoked);
+    if (dto.status === "suspended") {
+      this.options.platformLogins?.cancelOwner(userId);
+    }
     return dto;
   }
 
@@ -230,6 +238,7 @@ export class AdminService {
       return { taskIds: unfinished.map((task) => task.id), revoked: revokedHashes };
     });
     this.options.revocations.add(revoked);
+    this.options.platformLogins?.cancelOwner(userId);
     control.kick();
 
     const drained = await withinTimeout(
@@ -313,6 +322,8 @@ export class AdminService {
       const settings = scope.instanceSettings.get() ?? defaultInstanceSettings(credentialsResetAt);
       scope.instanceSettings.put({ ...settings, credentialsResetAt });
     });
+    // Before anything else runs: a login attempt still in progress must not store a new Secret.
+    this.options.platformLogins?.cancelAll();
     await this.options.rotation.rotate();
     return { credentialsResetAt };
   }

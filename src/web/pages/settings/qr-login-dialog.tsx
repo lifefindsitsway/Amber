@@ -1,6 +1,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { CircleAlert, CircleCheck, ShieldCheck, Smartphone } from "lucide-react";
 import QRCode from "qrcode";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { QR_POLL_INTERVAL_MS } from "../../../shared/defaults.ts";
 import { platformQrAttemptDtoSchema, platformQrStatusDtoSchema, type PlatformQrAttemptDto } from "../../../shared/dto/platform-account.ts";
@@ -9,58 +10,72 @@ import { ApiError } from "../../api/client.ts";
 import { useApi } from "../../api/context.tsx";
 import { queryKeys } from "../../api/queries.ts";
 import { Button } from "../../ui/button.tsx";
-import { Loading } from "../../ui/feedback.tsx";
+import { Loading, Spinner } from "../../ui/feedback.tsx";
 import { Modal } from "../../ui/modal.tsx";
+import { PlatformIcon } from "../../ui/platform-icons/platform-icon.tsx";
 import { RequestError } from "./settings-ui.tsx";
 
 const QR_PATH = "/api/platform-accounts/bilibili/qr";
 
 /**
- * The server-mode bilibili QR login: a button that asks the server for a
- * code and a dialog that polls it until the login is confirmed or the code lapses. The
- * attempt starts from the click, not from a mount effect, so a remount never creates a
- * second one.
+ * The server-mode bilibili QR login: `start` asks the server for a code and opens a dialog that
+ * polls it until the login is confirmed or the code lapses. The attempt starts from a click (the
+ * caller's handler), never from a mount effect, so a remount never creates a second one. Render
+ * `dialog` once, wherever the buttons that call `start` live.
  */
-export function QrLoginButton(props: { onConfirmed: () => void; variant?: "primary" | "secondary"; label?: string }) {
+export function useQrLogin(onConfirmed: () => void): { start: () => void; dialog: ReactNode } {
   const { t } = useTranslation();
   const client = useApi();
   const [open, setOpen] = useState(false);
-  const start = useMutation({ mutationFn: () => client.post(QR_PATH, platformQrAttemptDtoSchema) });
+  const attempt = useMutation({ mutationFn: () => client.post(QR_PATH, platformQrAttemptDtoSchema) });
   const begin = () => {
-    start.reset();
-    start.mutate();
+    attempt.reset();
+    attempt.mutate();
   };
-  return (
-    <>
-      <Button
-        size="sm"
-        variant={props.variant ?? "secondary"}
-        onClick={() => {
-          setOpen(true);
-          begin();
-        }}
-      >
-        {props.label ?? t("settings.platformAccounts.qr.open")}
-      </Button>
-      <Modal open={open} onOpenChange={setOpen} title={t("settings.platformAccounts.qr.title")}>
-        {start.data === undefined ? (
-          start.isError ? <RequestError error={start.error} /> : <Loading />
-        ) : (
-          <QrAttempt
-            key={start.data.attemptId}
-            attempt={start.data}
-            refreshing={start.isPending}
-            onRefresh={begin}
-            onConfirmed={() => {
-              setOpen(false);
-              props.onConfirmed();
-            }}
-          />
-        )}
-      </Modal>
-    </>
+  const dialog = (
+    <Modal
+      open={open}
+      onOpenChange={setOpen}
+      title={t("settings.platformAccounts.qr.title")}
+      titleIcon={<PlatformIcon platform="bilibili" size={20} />}
+      testId="qr-login-dialog"
+      footer={
+        <Button size="md" onClick={() => setOpen(false)}>
+          {t("common.action.cancel")}
+        </Button>
+      }
+    >
+      {attempt.data === undefined ? (
+        attempt.isError ? <RequestError error={attempt.error} /> : <Loading />
+      ) : (
+        <QrAttempt
+          key={attempt.data.attemptId}
+          attempt={attempt.data}
+          refreshing={attempt.isPending}
+          onRefresh={begin}
+          onConfirmed={() => {
+            setOpen(false);
+            onConfirmed();
+          }}
+        />
+      )}
+    </Modal>
   );
+  return {
+    start: () => {
+      setOpen(true);
+      begin();
+    },
+    dialog,
+  };
 }
+
+const STATUS_TONE: Readonly<Record<PlatformQrStatus, string>> = {
+  pending: "text-muted",
+  scanned: "text-accent",
+  expired: "text-danger",
+  confirmed: "text-ok",
+};
 
 /** One attempt: its code and its status, polled while the dialog shows it. */
 function QrAttempt(props: { attempt: PlatformQrAttemptDto; refreshing: boolean; onRefresh: () => void; onConfirmed: () => void }) {
@@ -109,16 +124,21 @@ function QrAttempt(props: { attempt: PlatformQrAttemptDto; refreshing: boolean; 
     };
   }, [client, attempt, status, round]);
 
+  // Once per attempt, however often the parent re-renders before the dialog closes.
+  const reported = useRef(false);
   useEffect(() => {
-    if (status === "confirmed") {
+    if (status === "confirmed" && !reported.current) {
+      reported.current = true;
       void queryClient.invalidateQueries({ queryKey: queryKeys.platformAccounts });
       onConfirmed();
     }
   }, [status, queryClient, onConfirmed]);
 
   const expired = status === "expired";
+  // The state is said in words and marked by its own icon, so colour is never the only signal.
+  const icon = status === "scanned" ? <Smartphone size={14} aria-hidden="true" /> : expired ? <CircleAlert size={14} aria-hidden="true" /> : status === "pending" ? <Spinner size={14} /> : <CircleCheck size={14} aria-hidden="true" />;
   return (
-    <div className="flex flex-col items-center gap-3">
+    <div className="flex flex-col items-center gap-3 pt-1">
       <div className={`relative rounded-md border border-line bg-white p-2 ${expired ? "opacity-30" : ""}`}>
         {image === undefined ? (
           <div className="size-48" />
@@ -126,8 +146,12 @@ function QrAttempt(props: { attempt: PlatformQrAttemptDto; refreshing: boolean; 
           <img src={image} alt={t("settings.platformAccounts.qr.image")} className="size-48" data-testid="qr-image" />
         )}
       </div>
-      <p className={`text-sm ${status === "scanned" ? "text-accent" : expired ? "text-danger" : "text-muted"}`} role="status">
-        {t(`settings.platformAccounts.qr.${status}`)}
+      <p className="text-center text-sm" data-testid="qr-instruction">
+        {t("settings.platformAccounts.qr.instruction")}
+      </p>
+      <p className={`inline-flex min-h-5 items-center gap-1.5 text-note font-medium ${STATUS_TONE[status]}`} role="status" data-state={status}>
+        {icon}
+        <span>{t(`settings.platformAccounts.qr.${status}`)}</span>
       </p>
       {expired ? (
         <Button size="sm" variant="primary" loading={props.refreshing} onClick={props.onRefresh}>
@@ -135,7 +159,19 @@ function QrAttempt(props: { attempt: PlatformQrAttemptDto; refreshing: boolean; 
         </Button>
       ) : null}
       <RequestError error={pollError} />
+      <TrustLine className="mt-1 justify-center text-center" />
     </div>
+  );
+}
+
+/** What Amber does and does not get from a login made on the platform's own page or app. */
+export function TrustLine(props: { className?: string }) {
+  const { t } = useTranslation();
+  return (
+    <p className={`flex items-start gap-1.5 text-note text-muted ${props.className ?? ""}`} data-testid="login-trust">
+      <ShieldCheck size={14} className="mt-[3px] shrink-0" aria-hidden="true" />
+      <span>{t("settings.platformAccounts.trust")}</span>
+    </p>
   );
 }
 

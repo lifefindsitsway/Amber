@@ -53,3 +53,56 @@ function unmapped(address: string): string {
   const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/iu.exec(address);
   return mapped?.[1] ?? address;
 }
+
+/** Request headers a proxy adds; any of them means the request did not come straight from this machine. */
+const FORWARDING_HEADERS = ["forwarded", "x-real-ip"];
+const FORWARDED_PREFIX = "x-forwarded-";
+/** `::1` in any of its spellings. */
+const IPV6_LOOPBACK = new BlockList();
+IPV6_LOOPBACK.addAddress("::1", "ipv6");
+
+/**
+ * Whether a request comes from a browser on the machine running Amber, with nothing in
+ * between: the socket peer is a loopback address, the request carries no forwarding header
+ * at all (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`) and its `Host` names a loopback host
+ * (`localhost`, `127.x.x.x`, `[::1]`, any port). A reverse proxy on the same machine connects
+ * from loopback too, which is why both header checks are needed; a `Host` naming the
+ * machine's public name means the page was opened through it.
+ */
+export function isSameMachineRequest(request: { peer: string | undefined; headers: Readonly<Record<string, string | string[] | undefined>> }): boolean {
+  if (!isLoopbackAddress(request.peer ?? "")) {
+    return false;
+  }
+  for (const [name, value] of Object.entries(request.headers)) {
+    const lower = name.toLowerCase();
+    if (value !== undefined && (FORWARDING_HEADERS.includes(lower) || lower.startsWith(FORWARDED_PREFIX))) {
+      return false;
+    }
+  }
+  const host = request.headers["host"];
+  return typeof host === "string" && isLoopbackHostHeader(host);
+}
+
+/** `127.0.0.0/8`, `::1`, or an IPv4-mapped `::ffff:127.x.x.x`. */
+export function isLoopbackAddress(address: string): boolean {
+  const plain = unmapped(address);
+  if (isIP(plain) === 4) {
+    return plain.startsWith("127.");
+  }
+  return isIP(plain) === 6 && IPV6_LOOPBACK.check(plain, "ipv6");
+}
+
+/** A `Host` header naming a loopback host, with or without a port. */
+function isLoopbackHostHeader(host: string): boolean {
+  const value = host.trim().toLowerCase();
+  const bracketed = /^\[([^\]]+)\](?::\d+)?$/u.exec(value);
+  if (bracketed !== null) {
+    const address = bracketed[1] as string;
+    return isIP(address) === 6 && IPV6_LOOPBACK.check(address, "ipv6");
+  }
+  const name = /^([^:]+)(?::\d+)?$/u.exec(value)?.[1];
+  if (name === undefined) {
+    return false;
+  }
+  return name === "localhost" || (isIP(name) === 4 && name.startsWith("127."));
+}

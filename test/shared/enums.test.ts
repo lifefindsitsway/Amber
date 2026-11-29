@@ -10,6 +10,8 @@ const EXPECTED: Readonly<Record<string, readonly (string | number)[]>> = {
   CONTENT_SOURCE_KINDS: ["bilibili", "youtube", "xiaohongshu", "douyin", "local"],
   PLATFORM_ACCOUNT_STATUSES: ["valid", "expired", "unknown"],
   PLATFORM_QR_STATUSES: ["pending", "scanned", "confirmed", "expired"],
+  HOST_LOGIN_STATUSES: ["waiting", "checking", "confirmed", "closed", "expired", "cancelled", "failed"],
+  HOST_BROWSER_UNAVAILABLE_REASONS: ["no_browser", "no_display", "unsupported_os", "launch_failed"],
   MEDIA_ASSET_KINDS: ["external_local", "managed_upload", "platform_cache", "extracted_audio", "temporary"],
   TRANSCRIPT_KINDS: ["platform", "imported", "asr", "manual", "corrected", "translated"],
   TIMING_FIDELITIES: ["exact_words", "inherited_segment", "segment_only"],

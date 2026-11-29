@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import type { FastifyInstance } from "fastify";
 import { monotonicFactory } from "ulid";
 import packageJson from "../../package.json" with { type: "json" };
-import { SERVER_PORT_DEFAULT, SETUP_TOKEN_TTL_MIN } from "../shared/defaults.ts";
+import { PLATFORM_METADATA_TIMEOUT_MS, SERVER_PORT_DEFAULT, SETUP_TOKEN_TTL_MIN } from "../shared/defaults.ts";
 import { ensureDataDir } from "./adapters/file-store/data-dir.ts";
 import { CACHE_DIR_NAME } from "../shared/app-identity.ts";
 import { FlatCacheFileStore } from "./adapters/file-store/flat-cache-file-store.ts";
@@ -29,8 +29,12 @@ import { downloadPlatformMedia } from "./adapters/platform/download.ts";
 import { DouyinAdapter } from "./adapters/platform/douyin/index.ts";
 import { XiaohongshuAdapter } from "./adapters/platform/xiaohongshu/index.ts";
 import { BilibiliQrLogin } from "./adapters/platform/bilibili/qr-login.ts";
+import { BilibiliHostLogin } from "./adapters/platform/bilibili/host-login.ts";
+import { XiaohongshuHostLogin } from "./adapters/platform/xiaohongshu/host-login.ts";
 import { YoutubeAdapter } from "./adapters/platform/youtube/index.ts";
-import { YtDlp } from "./adapters/platform/yt-dlp.ts";
+import { browserSessionEnv, YtDlp } from "./adapters/platform/yt-dlp.ts";
+import { createHostBrowser, type HostBrowserOptions } from "./adapters/host-browser/index.ts";
+import { isLoopbackAddress } from "./api/client-ip.ts";
 import { NodeProcessRunner } from "./adapters/process-runner/node-process-runner.ts";
 import { AesGcmSecretStore } from "./adapters/secret-store/aes-gcm-secret-store.ts";
 import { MASTER_KEY_ENV, resolveMasterKey } from "./adapters/secret-store/master-key.ts";
@@ -90,6 +94,8 @@ import { SubtitleImportService } from "./application/subtitle-import.ts";
 import { MediaAssetService } from "./application/media-assets.ts";
 import { PlatformAccountService } from "./application/platform-accounts.ts";
 import { PlatformQrLoginService } from "./application/platform-qr-login.ts";
+import { PlatformHostLoginService } from "./application/platform-host-login.ts";
+import { PlatformLoginCoordinator } from "./application/platform-login-coordinator.ts";
 import { PlatformDetailReuse } from "./application/platform-detail-reuse.ts";
 import { PlatformRegistry } from "./application/platforms.ts";
 import { OtherModelService } from "./application/other-models.ts";
@@ -137,6 +143,7 @@ import { SummaryStageExecutor } from "./pipeline/stages/summary.ts";
 import type { AsrProviderId } from "../shared/enums.ts";
 import type { AsrProviderFactory } from "./ports/asr-provider.ts";
 import type { AuthAdapter } from "./ports/auth-adapter.ts";
+import type { HostBrowser } from "./ports/host-browser.ts";
 import type { Repository } from "./ports/repository.ts";
 import type { Logger } from "./ports/logger.ts";
 import { childProcessEnv } from "./ports/process-runner.ts";
@@ -160,6 +167,13 @@ interface CommonConfig {
    * stdin can feed it changes; read from `env` when absent.
    */
   network?: NetworkRouter & NetworkStatusReader;
+  /**
+   * `AMBER_HOST_BROWSER=1`: the host-browser login window and reading the host's browser
+   * were asked for. In effect only in server mode listening on loopback (`hostBrowserSwitch`).
+   */
+  hostBrowser?: boolean;
+  /** Builds the host browser; the real adapter unless a test stands in for it. */
+  createHostBrowser?: (options: HostBrowserOptions) => HostBrowser;
 }
 
 export interface LocalConfig extends CommonConfig {
@@ -349,7 +363,20 @@ export async function compose(config: ComposeConfig): Promise<Composition> {
   const subtitleImport = new SubtitleImportService({ repository, ...(grants === undefined ? {} : { grants }) });
   const mediaAssets = new MediaAssetService({ repository, media, gate, locks: cachePaths, ...(grants === undefined ? {} : { grants }) });
   const network = config.network ?? new SystemProxyState(readProxyConfiguration(config.env));
-  const ytDlp = new YtDlp({ runner, binDir: config.binDir, dataDir: config.dataDir, env: childProcessEnv(config.env), router: network });
+  const hostBrowserInEffect = hostBrowserSwitch(config);
+  if (hostBrowserInEffect.requested && !hostBrowserInEffect.effective) {
+    startupLog("host_browser_ignored", { reason: hostBrowserInEffect.ignoredBecause });
+  }
+  const ytDlp = new YtDlp({
+    runner,
+    binDir: config.binDir,
+    dataDir: config.dataDir,
+    env: childProcessEnv(config.env),
+    router: network,
+    // Reading the host's own browser profile on a Linux desktop needs the session's home and
+    // keyring; only that one run gets them.
+    ...(hostBrowserInEffect.effective && process.platform === "linux" ? { browserSessionEnv: browserSessionEnv(config.env) } : {}),
+  });
   // Server mode applies the outbound network policy to every hop: private and reserved
   // address ranges are refused unless an administrator allowlisted the exact origin, the
   // connection goes to the address that was checked, and every redirect is checked again.
@@ -372,7 +399,18 @@ export async function compose(config: ComposeConfig): Promise<Composition> {
     new XiaohongshuAdapter({ http, download: downloadPlatformMedia }),
     new DouyinAdapter({ http, download: downloadPlatformMedia }),
   ]);
-  const platformAccounts = new PlatformAccountService({ repository, secrets, platforms });
+  // Every platform login write of the process goes through this one coordinator.
+  const platformLogins = new PlatformLoginCoordinator({ repository });
+  // The official login pages and their hints. Built in both modes: the desktop client's login
+  // window confirms through `PUT cookies` too, and a hint that proves nothing needs `valid`.
+  const hostLogins = [new BilibiliHostLogin(), new XiaohongshuHostLogin()];
+  const platformAccounts = new PlatformAccountService({
+    repository,
+    secrets,
+    platforms,
+    coordinator: platformLogins,
+    confirmRequiresValid: hostLogins.filter((login) => !login.hintProvesLogin).map((login) => login.platform),
+  });
   // What an import check read is reused by the import and the source stage that follow it:
   // one instance, handed to both, or the source stage would ask the platform again.
   const platformDetails = new PlatformDetailReuse();
@@ -388,6 +426,34 @@ export async function compose(config: ComposeConfig): Promise<Composition> {
   // QR code login is the server's way in; the desktop client has its login window.
   const platformQrLogin =
     config.mode === "server" ? new PlatformQrLoginService({ logins: [new BilibiliQrLogin({ http })], accounts: platformAccounts }) : undefined;
+  // The official login page in the host's browser, only while the deployment switch is in
+  // effect. Profiles live in the data directory's `tmp/`, which backups leave out.
+  const hostBrowser = hostBrowserInEffect.effective
+    ? (config.createHostBrowser ?? createHostBrowser)({
+        rootDir: join(layout.root, "tmp", "host-browser"),
+        env: config.env,
+        exportProfileCookies: (profileDir, signal) =>
+          ytDlp.dumpBrowserCookies({
+            // The fixed key of a profile kept with `--password-store=basic`; no keyring is asked.
+            browser: `chrome+basictext:${profileDir}`,
+            // Nothing is downloaded: no URL is given, so the extractor list only has to be valid.
+            extractors: ["generic"],
+            signal,
+            timeoutMs: PLATFORM_METADATA_TIMEOUT_MS,
+          }),
+        logger: lateLogger(() => appLogger?.child({ component: "host_browser" })),
+      })
+    : undefined;
+  const platformHostLogin =
+    hostBrowser === undefined
+      ? undefined
+      : new PlatformHostLoginService({
+          browser: hostBrowser,
+          logins: hostLogins,
+          accounts: platformAccounts,
+          platforms,
+          logger: lateLogger(() => appLogger?.child({ component: "host_login" })),
+        });
   const importContent = new ImportContentService({
     repository,
     bus,
@@ -692,6 +758,7 @@ export async function compose(config: ComposeConfig): Promise<Composition> {
     files,
     fileDeleter,
     coverBackfill,
+    platformLogins,
     // Local mode: the desktop shell rotates the key in Credential Manager after the reset.
     rotation:
       config.mode === "server"
@@ -717,6 +784,7 @@ export async function compose(config: ComposeConfig): Promise<Composition> {
     trash,
     platformAccounts,
     ...(platformQrLogin === undefined ? {} : { platformQrLogin }),
+    ...(platformHostLogin === undefined ? {} : { platformHostLogin }),
     asrProfiles,
     providers,
     otherModels,
@@ -842,6 +910,8 @@ export async function compose(config: ComposeConfig): Promise<Composition> {
     ...(setupToken === undefined ? {} : { setupToken: { value: setupToken.value, ttlMinutes: SETUP_TOKEN_TTL_MIN } }),
     startBackground() {
       background = (async () => {
+        // Login profiles a previous run left behind; nothing else uses that directory.
+        await hostBrowser?.sweep().catch((error: unknown) => startupLog("host_browser_sweep_failed", { message: String(error) }));
         // Interrupted cache replacements come first: until they are settled, the files at
         // their paths may be the only copies, which nothing after this may move or remove.
         await janitor.recoverSwaps().catch((error: unknown) => startupLog("cache_swap_recovery_failed", { message: String(error) }));
@@ -894,6 +964,9 @@ export async function compose(config: ComposeConfig): Promise<Composition> {
       stopping = true;
       // A SIGTERM right after listen can land mid-sweep; the database stays open until it ends.
       await background;
+      // Login attempts end first: their browsers close, and none may write once the database is closed.
+      await platformHostLogin?.close();
+      await platformLogins.close();
       maintenance?.disarm();
       // A running export reads the database and the cache files; it stops before either closes.
       await backupExport?.close();
@@ -968,7 +1041,7 @@ export function readConfig(env: NodeJS.ProcessEnv): ComposeConfig {
   if (!(LOG_LEVELS as readonly string[]).includes(logLevel)) {
     throw new Error(`AMBER_LOG_LEVEL must be one of ${LOG_LEVELS.join(", ")}`);
   }
-  const common = { dataDir, binDir, logLevel: logLevel as LogLevel, logDestination: process.stderr, env };
+  const common = { dataDir, binDir, logLevel: logLevel as LogLevel, logDestination: process.stderr, env, hostBrowser: parseHostBrowser(env["AMBER_HOST_BROWSER"]) };
   if (mode === "local") {
     const token = env["AMBER_SIDECAR_TOKEN"] ?? "";
     if (token.length < TOKEN_MIN_LENGTH) {
@@ -1004,6 +1077,57 @@ export function parsePublicOrigin(value: string | undefined): string {
     throw new Error("AMBER_PUBLIC_ORIGIN must be https://host[:port] (http:// only for 127.0.0.1 or localhost), without a path");
   }
   return url.origin;
+}
+
+/**
+ * `AMBER_HOST_BROWSER`: unset, empty or `0` is off, `1` asks for the host-browser login
+ * window; anything else is a configuration error.
+ */
+export function parseHostBrowser(value: string | undefined): boolean {
+  if (value === undefined || value === "" || value === "0") {
+    return false;
+  }
+  if (value === "1") {
+    return true;
+  }
+  throw new Error("AMBER_HOST_BROWSER must be 1 or 0");
+}
+
+/**
+ * Whether the host-browser switch is in effect: asked for, in server mode, the server listens
+ * on loopback only and its public origin names a loopback host. A reverse proxy on the same
+ * machine forwards remote visitors from loopback, possibly with a loopback `Host` and no
+ * forwarding header, so same-machine checks alone cannot tell them apart; such a server's
+ * public origin is never loopback. A switch asked for but not in effect is ignored, for the
+ * reason given.
+ */
+export function hostBrowserSwitch(config: Pick<ComposeConfig, "mode" | "env" | "hostBrowser"> & { publicOrigin?: string }): {
+  requested: boolean;
+  effective: boolean;
+  ignoredBecause?: "local_mode" | "listen_not_loopback" | "public_origin_not_loopback";
+} {
+  if (config.hostBrowser !== true) {
+    return { requested: false, effective: false };
+  }
+  if (config.mode !== "server") {
+    return { requested: true, effective: false, ignoredBecause: "local_mode" };
+  }
+  if (!isLoopbackHost(listenAddress(config.env).host)) {
+    return { requested: true, effective: false, ignoredBecause: "listen_not_loopback" };
+  }
+  let originHost: string;
+  try {
+    originHost = new URL(config.publicOrigin ?? "").hostname;
+  } catch {
+    originHost = "";
+  }
+  return isLoopbackHost(originHost) ? { requested: true, effective: true } : { requested: true, effective: false, ignoredBecause: "public_origin_not_loopback" };
+}
+
+/** `localhost`, `127.x.x.x` or `::1`, bracketed or not. */
+function isLoopbackHost(host: string): boolean {
+  const name = host.toLowerCase();
+  return name === "localhost" || isLoopbackAddress(name.replace(/^\[(.*)\]$/u, "$1"));
 }
 
 /**

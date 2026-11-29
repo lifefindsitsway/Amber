@@ -24,6 +24,9 @@ export const fakeShell = {
   saveCachedMedia: vi.fn<(grant: PickedFile["grant"], suggestedName: string) => Promise<{ savedPath: string } | null>>(),
   openBilibiliLogin: vi.fn<() => Promise<{ cookies: string } | null>>(),
   clearBilibiliPlayerSession: vi.fn<() => Promise<void>>(),
+  openXiaohongshuLogin: vi.fn<() => Promise<{ cookies: string } | null>>(),
+  waitXiaohongshuLogin: vi.fn<() => Promise<{ cookies: string } | null>>(),
+  closeXiaohongshuLogin: vi.fn<() => Promise<void>>(),
   rotateMasterKey: vi.fn<() => Promise<void>>(),
   pickBackupDestination: vi.fn<(suggestedName: string) => Promise<PickedFile | null>>(),
   inspectBackup: vi.fn<() => Promise<{ archive: PickedFile; report: RestoreInspectReport } | null>>(),
@@ -45,7 +48,7 @@ export const fakeShell = {
 
 export function resetFakeShell(): void {
   fakeShell.desktop = false;
-  for (const mock of [fakeShell.pickLocalFile, fakeShell.pickRelinkFile, fakeShell.saveBurnOutput, fakeShell.saveCachedMedia, fakeShell.openBilibiliLogin, fakeShell.clearBilibiliPlayerSession, fakeShell.rotateMasterKey, fakeShell.pickBackupDestination, fakeShell.inspectBackup, fakeShell.pickRestoreOriginalsDir, fakeShell.restoreBackup, fakeShell.beginUpdateInstall, fakeShell.endUpdateInstall, fakeShell.updateDownload, fakeShell.updateInstall, fakeShell.pickPackDestination, fakeShell.pickPackSource, fakeShell.pickPackOriginalsDir]) {
+  for (const mock of [fakeShell.pickLocalFile, fakeShell.pickRelinkFile, fakeShell.saveBurnOutput, fakeShell.saveCachedMedia, fakeShell.openBilibiliLogin, fakeShell.clearBilibiliPlayerSession, fakeShell.openXiaohongshuLogin, fakeShell.waitXiaohongshuLogin, fakeShell.closeXiaohongshuLogin, fakeShell.rotateMasterKey, fakeShell.pickBackupDestination, fakeShell.inspectBackup, fakeShell.pickRestoreOriginalsDir, fakeShell.restoreBackup, fakeShell.beginUpdateInstall, fakeShell.endUpdateInstall, fakeShell.updateDownload, fakeShell.updateInstall, fakeShell.pickPackDestination, fakeShell.pickPackSource, fakeShell.pickPackOriginalsDir]) {
     mock.mockReset();
   }
   fakeShell.listeners.clear();
@@ -64,6 +67,9 @@ export const fakeBridge = {
   saveCachedMedia: (grant: PickedFile["grant"], suggestedName: string) => fakeShell.saveCachedMedia(grant, suggestedName),
   openBilibiliLogin: () => fakeShell.openBilibiliLogin(),
   clearBilibiliPlayerSession: () => fakeShell.clearBilibiliPlayerSession(),
+  openXiaohongshuLogin: () => fakeShell.openXiaohongshuLogin(),
+  waitXiaohongshuLogin: () => fakeShell.waitXiaohongshuLogin(),
+  closeXiaohongshuLogin: () => fakeShell.closeXiaohongshuLogin(),
   rotateMasterKey: () => fakeShell.rotateMasterKey(),
   pickBackupDestination: (suggestedName: string) => fakeShell.pickBackupDestination(suggestedName),
   inspectBackup: () => fakeShell.inspectBackup(),

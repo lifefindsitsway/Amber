@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ClientIpResolver, parseTrustedProxyCidrs } from "../../../src/server/api/client-ip.ts";
+import { ClientIpResolver, isLoopbackAddress, isSameMachineRequest, parseTrustedProxyCidrs } from "../../../src/server/api/client-ip.ts";
 
 describe("ClientIpResolver", () => {
   it("uses the socket peer unless it is a trusted proxy, then the rightmost forwarded hop", () => {
@@ -20,5 +20,47 @@ describe("ClientIpResolver", () => {
     }
     expect(parseTrustedProxyCidrs(" 10.0.0.0/8, ,172.16.0.0/12 ")).toEqual(["10.0.0.0/8", "172.16.0.0/12"]);
     expect(parseTrustedProxyCidrs(undefined)).toEqual([]);
+  });
+});
+
+describe("isSameMachineRequest", () => {
+  const sameMachine = (peer: string | undefined, headers: Record<string, string | string[] | undefined>) => isSameMachineRequest({ peer, headers });
+
+  it("accepts a loopback peer naming a loopback host, over IPv4, IPv6 or a mapped address", () => {
+    for (const peer of ["127.0.0.1", "127.8.9.10", "::1", "0:0:0:0:0:0:0:1", "::ffff:127.0.0.1"]) {
+      expect(sameMachine(peer, { host: "localhost:4191" }), peer).toBe(true);
+    }
+    for (const host of ["localhost", "LOCALHOST:4191", "127.0.0.1:4191", "127.0.0.1", "127.1.2.3:80", "[::1]:4191", "[::1]"]) {
+      expect(sameMachine("127.0.0.1", { host }), host).toBe(true);
+    }
+  });
+
+  it("refuses a peer on another machine", () => {
+    for (const peer of ["192.168.1.20", "10.0.0.2", "::ffff:192.168.1.20", "fe80::1", "2001:db8::1", "", undefined]) {
+      expect(sameMachine(peer, { host: "localhost:4191" }), String(peer)).toBe(false);
+    }
+  });
+
+  it("refuses a request that went through a proxy, whatever the forwarding header", () => {
+    for (const header of ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "x-forwarded-prefix", "x-real-ip", "X-Forwarded-For"]) {
+      expect(sameMachine("127.0.0.1", { host: "localhost:4191", [header]: "127.0.0.1" }), header).toBe(false);
+    }
+    // An empty header is still a header a proxy added.
+    expect(sameMachine("127.0.0.1", { host: "localhost:4191", "x-forwarded-for": "" })).toBe(false);
+  });
+
+  it("refuses a Host that is not a loopback name, or none", () => {
+    for (const host of ["evil.com", "evil.com:4191", "amber.example.com", "192.168.1.20:4191", "localhost.evil.com", "[2001:db8::1]:4191", "127.0.0.1.evil.com", "", "localhost:4191, evil.com"]) {
+      expect(sameMachine("127.0.0.1", { host }), host).toBe(false);
+    }
+    expect(sameMachine("127.0.0.1", {})).toBe(false);
+    expect(sameMachine("127.0.0.1", { host: ["localhost", "evil.com"] })).toBe(false);
+  });
+});
+
+describe("isLoopbackAddress", () => {
+  it("knows 127.0.0.0/8, ::1 and mapped loopback, and nothing else", () => {
+    expect(["127.0.0.1", "127.255.255.254", "::1", "::ffff:127.0.0.1"].every(isLoopbackAddress)).toBe(true);
+    expect(["0.0.0.0", "::", "128.0.0.1", "::ffff:10.0.0.1", "localhost", "not-an-ip"].some(isLoopbackAddress)).toBe(false);
   });
 });

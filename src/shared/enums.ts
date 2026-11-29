@@ -33,6 +33,18 @@ export type PlatformAccountStatus = (typeof PLATFORM_ACCOUNT_STATUSES)[number];
 export const PLATFORM_QR_STATUSES = ["pending", "scanned", "confirmed", "expired"] as const;
 export type PlatformQrStatus = (typeof PLATFORM_QR_STATUSES)[number];
 
+/**
+ * A host-browser login attempt: `waiting` for the user, `checking` with the platform,
+ * then one terminal state. `closed` = the user closed the window without a confirmed login;
+ * `failed` carries a `HostBrowserUnavailableReason`.
+ */
+export const HOST_LOGIN_STATUSES = ["waiting", "checking", "confirmed", "closed", "expired", "cancelled", "failed"] as const;
+export type HostLoginStatus = (typeof HOST_LOGIN_STATUSES)[number];
+
+/** Why the host browser could not be used: none found, no graphical display, an OS not supported, or it exited right after launch. */
+export const HOST_BROWSER_UNAVAILABLE_REASONS = ["no_browser", "no_display", "unsupported_os", "launch_failed"] as const;
+export type HostBrowserUnavailableReason = (typeof HOST_BROWSER_UNAVAILABLE_REASONS)[number];
+
 export const MEDIA_ASSET_KINDS = [
   "external_local",
   "managed_upload",

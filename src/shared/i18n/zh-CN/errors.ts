@@ -185,6 +185,10 @@ export const refinedErrors: Readonly<Partial<Record<RefinedErrorCode, string>>> 
   "conflict.cover_backfill_active": "封面正在批量保存，完成或停止后再试",
   "forbidden.account_suspended": "账号已被暂停",
   "forbidden.must_change_password": "请先修改密码",
+  "forbidden.remote_client": "只能在运行 Amber 的这台电脑上使用这种登录方式",
+  "conflict.host_browser_unavailable": "无法打开官网登录窗口，请改用其他登录方式",
+  "conflict.host_browser_busy": "已经有一个官网登录窗口开着，请先完成或关闭它",
+  "conflict.login_not_confirmed": "平台没有确认这次登录，请在登录窗口里完成登录",
 };
 
 /** Why a media cache location was refused, by `CacheDirReason`; `unknown` covers a reason this build does not know. */

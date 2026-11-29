@@ -42,7 +42,7 @@ const XIAOHONGSHU_TRUSTED_HOSTS: readonly string[] = ["xiaohongshu.com", "xhslin
 /** Where a login is sent and checked: the desktop site's host. */
 const LOGIN_HOST = "www.xiaohongshu.com";
 /** The desktop home feed, whose embedded state says whether its viewer is logged in. */
-const HOME_PAGE = "https://www.xiaohongshu.com/explore";
+export const HOME_PAGE = "https://www.xiaohongshu.com/explore";
 /** A phone browser's identity; the mobile share page is served to it. */
 const MOBILE_USER_AGENT =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1";

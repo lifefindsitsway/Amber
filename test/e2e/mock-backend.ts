@@ -993,6 +993,9 @@ export async function installMockBackend(page: Page, options: MockOptions = {}):
             { platform: "bilibili", credentialStatus: "missing", hasCredential: false },
             { platform: "youtube", credentialStatus: "missing", hasCredential: false },
           ],
+          // What each run mode offers by default: the client reads browsers, a server opened from
+          // elsewhere offers the QR login (mock-platform-accounts.ts stands in the other cases).
+          methods: mode === "local" ? { hostLogin: [], browserCookies: ["youtube"], qrLogin: [] } : { hostLogin: [], browserCookies: [], qrLogin: ["bilibili"] },
         }),
       "GET /api/summary-templates": () => summaryTemplateListDtoSchema.parse({ items: TEMPLATES }),
       "GET /api/collections": () => collectionListDtoSchema.parse({ items: [] }),
