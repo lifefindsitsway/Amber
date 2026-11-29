@@ -2,7 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 //! Amber desktop shell: window, sidecar lifecycle, updater and the few capabilities only a
-//! native shell has (file dialogs with signed grants, the isolated login window, the master
+//! native shell has (file dialogs with signed grants, the isolated login windows, the master
 //! key in the Credential Manager). Business logic lives in the sidecar behind `/api`.
 
 mod backup;
@@ -14,9 +14,11 @@ mod files;
 mod marker;
 mod master_key;
 mod pack;
+mod platform_login;
 mod sidecar;
 mod system_proxy;
 mod update_download;
+mod xiaohongshu_login;
 
 /// Named default constants, generated from src/shared/defaults.ts by `pnpm build`.
 mod defaults {
@@ -85,6 +87,7 @@ fn main() {
             app.manage(supervisor);
             app.manage(backup::NativeOps::default());
             app.manage(update_download::UpdateDownloads::default());
+            app.manage(xiaohongshu_login::XiaohongshuLogin::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -110,6 +113,9 @@ fn main() {
             pack::pick_pack_originals_dir,
             bilibili_login::open_bilibili_login,
             bilibili_login::clear_bilibili_player_session,
+            xiaohongshu_login::xiaohongshu_login_open,
+            xiaohongshu_login::xiaohongshu_login_wait,
+            xiaohongshu_login::xiaohongshu_login_close,
             rotate_master_key
         ])
         .run(tauri::generate_context!())
