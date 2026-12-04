@@ -221,6 +221,25 @@ export function summaryQueryOf(state: UsageState, currency: PriceCurrency): Usag
   };
 }
 
+/**
+ * The heat map's own read: a fixed window of whole Beijing days, by day, under the page's
+ * credential and model filters and display currency. It ignores the time range, the bucket size
+ * and the simulation, so changing those never reloads the map.
+ */
+export function heatmapQueryOf(state: UsageState, currency: PriceCurrency, window: { from: number; to: number }): UsageSummaryQuery {
+  const { profileKey, credentialVersion, modelKey } = filterOf(state);
+  return {
+    range: "custom",
+    from: window.from,
+    to: window.to,
+    granularity: "day",
+    displayCurrency: currency,
+    ...(profileKey === undefined ? {} : { profileKey }),
+    ...(credentialVersion === undefined ? {} : { credentialVersion }),
+    ...(modelKey === undefined ? {} : { modelKey }),
+  };
+}
+
 export function activitiesQueryOf(state: UsageState, currency: PriceCurrency, position: { page: number; pageSize: ListPageSize }): UsageActivitiesQuery {
   return { ...filterOf(state), displayCurrency: currency, page: position.page, pageSize: position.pageSize };
 }

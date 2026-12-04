@@ -516,12 +516,13 @@ export function useWebSearchMutations() {
  * The usage analysis reads. Each one keeps the previous answer on screen while a changed
  * filter loads, so the page does not collapse into a skeleton on every click.
  */
-export function useUsageSummary(query: UsageSummaryQuery) {
+export function useUsageSummary(query: UsageSummaryQuery, enabled = true) {
   const client = useApi();
   return useQuery({
     queryKey: [...queryKeys.usage, "summary", query] as const,
     queryFn: () => client.get(`/api/usage/summary${queryString({ ...query })}`, usageSummaryResponseSchema),
     placeholderData: keepPreviousData,
+    enabled,
   });
 }
 

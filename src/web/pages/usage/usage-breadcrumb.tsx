@@ -1,6 +1,7 @@
-import { X } from "lucide-react";
+import { ArrowLeft } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { formatBeijingMonth, formatBeijingMonthDay } from "../../format.ts";
+import { Button } from "../../ui/button.tsx";
 import type { UsagePatch } from "./usage-state.ts";
 
 const MS_PER_HOUR = 3_600_000;
@@ -75,15 +76,11 @@ export function UsageBreadcrumb(props: { from: number; to: number; onNavigate: (
         ))}
       </ol>
       {parent?.patch === undefined ? null : (
-        <button
-          type="button"
-          className="inline-flex shrink-0 items-center gap-0.5 rounded text-muted outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-accent"
-          data-testid="usage-breadcrumb-back"
-          onClick={() => parent.patch !== undefined && props.onNavigate(parent.patch)}
-        >
+        // An outlined button like the page's other controls: a bare word here went unnoticed.
+        <Button size="sm" className="shrink-0" data-testid="usage-breadcrumb-back" onClick={() => parent.patch !== undefined && props.onNavigate(parent.patch)}>
+          <ArrowLeft size={14} aria-hidden="true" />
           {t("usage.breadcrumb.back")}
-          <X size={12} aria-hidden="true" />
-        </button>
+        </Button>
       )}
     </nav>
   );

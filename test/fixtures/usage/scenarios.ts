@@ -343,6 +343,30 @@ export function asrOnlyScenario(): FixtureScenario {
   return { id: "asr-only", now: SCENARIO_NOW, calls, cacheObserved: [] };
 }
 
+/** Days of the year before the main scenario's five weeks; a day starts 08:00 Beijing time. */
+const YEAR_FIRST_DAY = beijing(2025, 11, 10, 8);
+const YEAR_LAST_DAY = beijing(2026, 10, 8, 8);
+const MS_PER_DAY = 24 * 60 * MS_PER_MINUTE;
+
+/**
+ * The main scenario plus a year of sparse daily chats for the heat map: most days quiet, some
+ * busy, one far busier than the rest; one day has only an unpriced transcription.
+ */
+export function yearScenario(): FixtureScenario {
+  const base = mainScenario();
+  const w = world();
+  const rand = randomSource(365);
+  const extra: FixtureCall[] = [];
+  for (let at = YEAR_FIRST_DAY; at <= YEAR_LAST_DAY; at += MS_PER_DAY) {
+    if (rand() >= 0.45) continue;
+    const owner = group(`y-${at}`, "chat", "日常对话", "content-daily");
+    extra.push(...chatCalls(rand, owner, w.deepseekChat, at, 1 + Math.floor(rand() ** 3 * 12)));
+  }
+  extra.push(...chatCalls(rand, group("y-peak", "chat", "集中整理的一天", "content-peak"), w.deepseekChat, beijing(2026, 3, 3, 9), 40));
+  extra.push(asrCall(group("y-asr", "task", "只转写的一天", "content-asr-day"), w.funAsr, beijing(2026, 6, 15, 10), { audioMs: 3 * MS_PER_MINUTE, price: null }));
+  return { ...base, id: "year", calls: [...extra.filter((call) => call.at < beijing(2026, 6, 15) || call.at >= beijing(2026, 6, 16) || call.group.id === "y-asr"), ...base.calls] };
+}
+
 export function emptyScenario(): FixtureScenario {
   return { id: "empty", now: SCENARIO_NOW, calls: [], cacheObserved: [] };
 }
@@ -366,6 +390,7 @@ export const SCENARIOS = {
   deleted: deletedScenario,
   "asr-only": asrOnlyScenario,
   empty: emptyScenario,
+  year: yearScenario,
   loading: loadingScenario,
   error: errorScenario,
 } as const;

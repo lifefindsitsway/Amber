@@ -10,7 +10,7 @@ const STYLES = readFileSync(join(REPO_ROOT, "src/web/styles.css"), "utf8");
  * Every `--color-*` declared in the blocks opened by `selector`, merged in source order. A value
  * is a hex colour or a reference to another theme colour, kept as `var(--color-<name>)`.
  */
-function colorsOf(selector: string): Record<string, string> {
+function colorsOf(selector: string, prefix = "color"): Record<string, string> {
   const colors: Record<string, string> = {};
   let from = 0;
   for (;;) {
@@ -22,7 +22,7 @@ function colorsOf(selector: string): Record<string, string> {
       continue;
     }
     const end = STYLES.indexOf("}", start);
-    for (const match of STYLES.slice(start, end).matchAll(/--color-([a-z-]+):\s*(#[0-9a-fA-F]{6}|var\(--color-[a-z-]+\))\s*;/g)) {
+    for (const match of STYLES.slice(start, end).matchAll(new RegExp(`--${prefix}-([a-z0-9-]+):\\s*(#[0-9a-fA-F]{6}|var\\(--color-[a-z-]+\\))\\s*;`, "g"))) {
       colors[match[1] as string] = (match[2] as string).toLowerCase();
     }
     from = end;
@@ -83,6 +83,26 @@ const PAIRS: ReadonlyArray<readonly [string, readonly string[]]> = [
 ];
 
 const TEXT_MIN = 4.5;
+/** Non-text contrast (WCAG 1.4.11) for the strongest step of a graphic scale. */
+const GRAPHIC_MIN = 3;
+
+/** Steps of the usage heat map (level 0 = no calls), per theme; the eye-care themes set their own. */
+const HEAT_LEVELS = 4;
+/** An empty day still shows as a square on the panel. */
+const HEAT_EMPTY_MIN = 1.1;
+/** Neighbouring steps stay apart. */
+const HEAT_STEP_MIN = 1.15;
+function heatStepsOf(...selectors: string[]): string[] {
+  const merged: Record<string, string> = {};
+  for (const selector of selectors) Object.assign(merged, colorsOf(selector, "usage-heat"));
+  return Array.from({ length: HEAT_LEVELS + 1 }, (_, level) => merged[String(level)] ?? "");
+}
+const HEAT_STEPS: Record<string, string[]> = {
+  light: heatStepsOf(":root"),
+  dark: heatStepsOf(":root", ".dark"),
+  "bean-green": heatStepsOf(":root", 'html[data-theme="bean-green"]'),
+  parchment: heatStepsOf(":root", 'html[data-theme="parchment"]'),
+};
 
 describe("theme colour contrast", () => {
   it("declares the shared roles in every theme", () => {
@@ -111,6 +131,28 @@ describe("theme colour contrast", () => {
         const ratio = contrast(colors[foreground] as string, colors[ground] as string);
         if (ratio < TEXT_MIN) failures.push(`${foreground} on ${ground}: ${ratio.toFixed(2)}`);
       }
+    }
+    expect(failures).toEqual([]);
+  });
+
+  it.each(Object.keys(THEMES))("steps the usage heat map away from its panel in the %s theme", (name) => {
+    const panel = (THEMES[name] as Record<string, string>)["panel"] as string;
+    const steps = HEAT_STEPS[name] as string[];
+    expect(steps, `${name}: --usage-heat-0..${HEAT_LEVELS}`).toHaveLength(HEAT_LEVELS + 1);
+    for (const step of steps) expect(step).toMatch(/^#[0-9a-f]{6}$/);
+    const fromPanel = steps.map((step) => contrast(step, panel));
+    const failures: string[] = [];
+    // A day without calls still reads as a square on the panel.
+    if ((fromPanel[0] as number) < HEAT_EMPTY_MIN) failures.push(`heat-0 on panel: ${(fromPanel[0] as number).toFixed(2)}`);
+    // The deepest step is a graphic that has to stand out (WCAG non-text contrast).
+    if ((fromPanel[HEAT_LEVELS] as number) < GRAPHIC_MIN) failures.push(`heat-${HEAT_LEVELS} on panel: ${(fromPanel[HEAT_LEVELS] as number).toFixed(2)}`);
+    for (let level = 1; level <= HEAT_LEVELS; level += 1) {
+      // Monotonic: each step lies further from the panel, in the same direction, than the one before.
+      const towardDark = luminance(steps[level] as string) < luminance(steps[level - 1] as string);
+      const panelIsLighter = luminance(panel) > luminance(steps[0] as string);
+      if (towardDark !== panelIsLighter) failures.push(`heat-${level} turns back toward the panel`);
+      const step = contrast(steps[level] as string, steps[level - 1] as string);
+      if (step < HEAT_STEP_MIN) failures.push(`heat-${level} vs heat-${level - 1}: ${step.toFixed(2)}`);
     }
     expect(failures).toEqual([]);
   });

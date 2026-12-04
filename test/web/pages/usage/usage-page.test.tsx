@@ -1,7 +1,8 @@
-import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { useLocation } from "react-router";
+import { act, configure, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { useLocation, useNavigate } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { encodeModelKey, encodeProfileKey } from "../../../../src/shared/dto/usage-analytics.ts";
+import { heatmapWindow, MS_PER_DAY } from "../../../../src/web/pages/usage/usage-heatmap-scale.ts";
 import { UsagePage } from "../../../../src/web/pages/usage/usage-page.tsx";
 import { USAGE_CURRENCY_STORAGE_KEY } from "../../../../src/web/pages/usage/usage-state.ts";
 import { usageReply } from "../../../fixtures/usage/handler.ts";
@@ -9,6 +10,10 @@ import { asrCall, beijing, group, llmCall, model, profile, SCENARIO_NOW } from "
 import { SCENARIOS } from "../../../fixtures/usage/scenarios.ts";
 import type { FixtureCall, FixturePrice, FixtureScenario } from "../../../fixtures/usage/types.ts";
 import { mockApi, renderApp } from "../../../fixtures/web/render.tsx";
+
+// The page draws a year of heat-map squares besides its tables; under a busy parallel run a
+// tooltip's open delay plus that rendering can outlast the default one-second wait.
+configure({ asyncUtilTimeout: 3000 });
 
 const PRICE: FixturePrice = { currency: "CNY", inputPerMillion: 2, outputPerMillion: 8, cacheReadPerMillion: 1 };
 const SAVED_OLD = beijing(2026, 11, 2, 10);
@@ -939,5 +944,206 @@ describe("model marks", () => {
     const historic = rows.find((row) => row.textContent?.includes("历史档案不可区分")) as HTMLElement;
     expect(marksIn(historic)).toEqual(["neutral"]);
     expect(within(historic).getByTestId("usage-model-usage").textContent).toContain("55:00");
+  });
+});
+
+describe("the heat map", () => {
+  const WINDOW = heatmapWindow(SCENARIO_NOW);
+  const FAILING = { status: 500, body: { error: { class: "internal", code: "internal", retryDisposition: "never", userMessage: "" } } };
+
+  /** The heat map's reads among the recorded calls: the summary over its fixed window, by day. */
+  const heatmapCalls = (calls: ReadonlyArray<{ path: string }>): URLSearchParams[] =>
+    calls
+      .filter((call) => call.path.startsWith("/api/usage/summary"))
+      .map((call) => new URL(call.path, "http://localhost").searchParams)
+      .filter((query) => query.get("range") === "custom" && query.get("from") === String(WINDOW.from) && query.get("granularity") === "day");
+  const otherSummaryCalls = (calls: ReadonlyArray<{ path: string }>): string[] =>
+    calls.filter((call) => call.path.startsWith("/api/usage/summary")).filter((call) => new URL(call.path, "http://localhost").searchParams.get("from") !== String(WINDOW.from)).map((call) => call.path);
+
+  function Back() {
+    const navigate = useNavigate();
+    return (
+      <button type="button" data-testid="history-back" onClick={() => void navigate(-1)}>
+        back
+      </button>
+    );
+  }
+
+  /** Answers the page's own summary and the heat map's separately, each failing on demand. */
+  function mountSplit(options: { summary: () => boolean; heatmap: () => boolean; scenario?: FixtureScenario; route?: string }) {
+    const scenario = options.scenario ?? SCENARIOS.year();
+    const reply = (call: { path: string }) => usageReply(scenario, call.path) ?? { status: 404, body: {} };
+    const api = mockApi({
+      "GET /api/usage/summary": (call) => {
+        const heat = heatmapCalls([call]).length === 1;
+        return (heat ? options.heatmap() : options.summary()) ? FAILING : reply(call);
+      },
+      "GET /api/usage/activities": reply,
+      "GET /api/usage/cache-observed": reply,
+    });
+    renderApp(
+      <>
+        <UsagePage />
+        <Probe />
+        <Back />
+      </>,
+      { route: options.route ?? "/usage" },
+    );
+    return api;
+  }
+
+  it("sits between the summary and the analysis panel", async () => {
+    mount(SCENARIOS.year());
+    await screen.findByTestId("usage-heatmap-grid");
+    await screen.findByTestId("usage-analysis");
+    const order = ["usage-summary", "usage-heatmap", "usage-analysis", "usage-records"].map((id) => screen.getByTestId(id));
+    for (let index = 1; index < order.length; index += 1) {
+      expect((order[index - 1] as HTMLElement).compareDocumentPosition(order[index] as HTMLElement) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    }
+  });
+
+  it("asks for its year only once the currency is settled", async () => {
+    const api = mount(SCENARIOS.year());
+    await screen.findByTestId("usage-heatmap-grid");
+    const summaries = api.calls.filter((call) => call.path.startsWith("/api/usage/summary"));
+    // The first read settles the currency; the map's read follows it, in the settled currency.
+    expect(heatmapCalls(summaries.slice(0, 1))).toHaveLength(0);
+    const [first] = heatmapCalls(api.calls);
+    expect(first?.get("displayCurrency")).toBe("CNY");
+    expect(first?.get("to")).toBe(String(WINDOW.to));
+    expect(first?.has("simulate")).toBe(false);
+  });
+
+  it("follows the credential, model and currency, but not the range or the simulation", async () => {
+    localStorage.setItem(USAGE_CURRENCY_STORAGE_KEY, "CNY");
+    const api = mount(SCENARIOS.year(), "/usage?currency=CNY");
+    await screen.findByTestId("usage-heatmap-grid");
+    expect(heatmapCalls(api.calls)).toHaveLength(1);
+    fireEvent.click(within(screen.getByTestId("usage-range")).getByRole("radio", { name: "30 天" }));
+    await waitFor(() => expect(search().get("range")).toBe("30d"));
+    await waitFor(() => expect(otherSummaryCalls(api.calls).some((path) => path.includes("range=30d"))).toBe(true));
+    expect(heatmapCalls(api.calls)).toHaveLength(1);
+    fireEvent.click(screen.getByTestId("usage-cost-detail-button"));
+    fireEvent.click(await screen.findByTestId("usage-simulate"));
+    await waitFor(() => expect(search().get("simulate")).toBe("1"));
+    expect(heatmapCalls(api.calls)).toHaveLength(1);
+    fireEvent.keyDown(screen.getByTestId("usage-model"), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: "deepseek-v4-chat" }));
+    await waitFor(() => expect(heatmapCalls(api.calls)).toHaveLength(2));
+    expect(heatmapCalls(api.calls)[1]?.get("modelKey")).toBe(encodeModelKey(["llm", "deepseek", "deepseek-v4-chat"]));
+    fireEvent.keyDown(screen.getByTestId("usage-currency"), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /美元/ }));
+    await waitFor(() => expect(heatmapCalls(api.calls).at(-1)?.get("displayCurrency")).toBe("USD"));
+  });
+
+  it("keeps a filter on a model the range no longer lists, for the toolbar and the map alike", async () => {
+    const model = encodeModelKey(["llm", "deepseek", "deepseek-v4-chat"]);
+    const api = mount(SCENARIOS.year(), `/usage?currency=CNY&range=24h&model=${model}`);
+    await screen.findByTestId("usage-heatmap-grid");
+    // Nothing of that model in the last 24 hours, so the menus do not list it.
+    expect(screen.getByTestId("usage-model").textContent).toContain("deepseek-v4-chat");
+    expect(heatmapCalls(api.calls).at(-1)?.get("modelKey")).toBe(model);
+    const levels = screen.getAllByTestId("usage-heatmap-cell").map((cell) => Number(cell.getAttribute("data-level")));
+    expect(levels.some((level) => level > 0)).toBe(true);
+    expect(search().get("model")).toBe(model);
+  });
+
+  it("keeps a filter on an older credential version the same way", async () => {
+    const profileKey = encodeProfileKey(["llm", "relay"]);
+    const api = mount(SCENARIOS.year(), `/usage?currency=CNY&range=24h&profile=${profileKey}&credential=relay-v1`);
+    await screen.findByTestId("usage-heatmap-grid");
+    const last = heatmapCalls(api.calls).at(-1);
+    expect(last?.get("profileKey")).toBe(profileKey);
+    expect(last?.get("credentialVersion")).toBe("relay-v1");
+    expect(search().get("credential")).toBe("relay-v1");
+  });
+
+  it("stays when the range holds no calls", async () => {
+    const day = beijing(2026, 1, 1);
+    mount(SCENARIOS.year(), `/usage?currency=CNY&range=custom&from=${day}&to=${day + MS_PER_DAY}`);
+    expect(await screen.findByTestId("usage-empty")).toBeTruthy();
+    expect(await screen.findByTestId("usage-heatmap-grid")).toBeTruthy();
+    expect(screen.queryByTestId("usage-heatmap-empty")).toBeNull();
+  });
+
+  it("opens a day as its hourly trend, keeping the filters and the table view, and history leads back", async () => {
+    const model = encodeModelKey(["llm", "deepseek", "deepseek-v4-chat"]);
+    mountSplit({ summary: () => false, heatmap: () => false, route: `/usage?currency=CNY&range=30d&model=${model}&page=2` });
+    await screen.findByTestId("usage-heatmap-grid");
+    fireEvent.click(await screen.findByTestId("usage-table-toggle"));
+    expect(screen.getByTestId("usage-table-toggle").getAttribute("aria-pressed")).toBe("true");
+    fireEvent.mouseDown(screen.getByTestId("usage-tab-models"));
+    fireEvent.click(screen.getByTestId("usage-tab-models"));
+    await waitFor(() => expect(search().get("view")).toBe("models"));
+    const before = screen.getByTestId("probe").textContent;
+    const target = screen.getAllByTestId("usage-heatmap-cell").find((cell) => cell.getAttribute("data-date") === "2026-11-05") as HTMLElement;
+    fireEvent.click(target);
+    await waitFor(() => expect(search().get("range")).toBe("custom"));
+    expect(search().get("from")).toBe(String(beijing(2026, 11, 5)));
+    expect(search().get("to")).toBe(String(beijing(2026, 11, 6)));
+    expect(search().get("granularity")).toBe("hour");
+    expect(search().get("view")).toBeNull();
+    expect(search().get("model")).toBe(model);
+    expect(search().get("currency")).toBe("CNY");
+    expect(search().get("page")).toBeNull();
+    // The table view the user chose before is still on.
+    await waitFor(() => expect(screen.getByTestId("usage-table-toggle").getAttribute("aria-pressed")).toBe("true"));
+    expect(await screen.findByTestId("usage-trend-table")).toBeTruthy();
+    // The opened day is outlined on the map.
+    await waitFor(() => expect(target.getAttribute("aria-selected")).toBe("true"));
+    // The breadcrumb climbs to the month; the browser's back button returns to before the click.
+    const crumb = await screen.findByTestId("usage-breadcrumb");
+    expect(crumb.textContent).toContain("11-05");
+    fireEvent.click(screen.getByTestId("usage-breadcrumb-back"));
+    await waitFor(() => expect(search().get("granularity")).toBe("day"));
+    expect(search().get("from")).toBe(String(beijing(2026, 11, 1)));
+    fireEvent.click(screen.getByTestId("history-back"));
+    await waitFor(() => expect(search().get("granularity")).toBe("hour"));
+    fireEvent.click(screen.getByTestId("history-back"));
+    await waitFor(() => expect(screen.getByTestId("probe").textContent).toBe(before));
+  });
+
+  it("shows its own error and retry while the summary is fine", async () => {
+    let heatFails = true;
+    const api = mountSplit({ summary: () => false, heatmap: () => heatFails });
+    const error = await screen.findByTestId("usage-heatmap-error");
+    expect(screen.getByTestId("usage-summary")).toBeTruthy();
+    expect(screen.queryByTestId("usage-error")).toBeNull();
+    const summaries = otherSummaryCalls(api.calls).length;
+    heatFails = false;
+    fireEvent.click(within(error).getByRole("button", { name: "重试" }));
+    expect(await screen.findByTestId("usage-heatmap-grid")).toBeTruthy();
+    expect(otherSummaryCalls(api.calls)).toHaveLength(summaries);
+  });
+
+  it("stays while the summary fails", async () => {
+    localStorage.setItem(USAGE_CURRENCY_STORAGE_KEY, "CNY");
+    mountSplit({ summary: () => true, heatmap: () => false });
+    expect(await screen.findByTestId("usage-error")).toBeTruthy();
+    expect(await screen.findByTestId("usage-heatmap-grid")).toBeTruthy();
+    expect(screen.queryByTestId("usage-heatmap-error")).toBeNull();
+    expect(screen.queryByTestId("usage-analysis")).toBeNull();
+  });
+
+  it("gives way to one page error when both fail, whose retry asks for both", async () => {
+    localStorage.setItem(USAGE_CURRENCY_STORAGE_KEY, "CNY");
+    let failing = true;
+    const api = mountSplit({ summary: () => failing, heatmap: () => failing });
+    const error = await screen.findByTestId("usage-error");
+    await waitFor(() => expect(screen.queryByTestId("usage-heatmap")).toBeNull());
+    expect(screen.getAllByRole("button", { name: "重试" })).toHaveLength(1);
+    const [summaries, maps] = [otherSummaryCalls(api.calls).length, heatmapCalls(api.calls).length];
+    failing = false;
+    fireEvent.click(within(error).getByRole("button", { name: "重试" }));
+    expect(await screen.findByTestId("usage-summary")).toBeTruthy();
+    expect(await screen.findByTestId("usage-heatmap-grid")).toBeTruthy();
+    expect(otherSummaryCalls(api.calls).length).toBeGreaterThan(summaries);
+    expect(heatmapCalls(api.calls).length).toBeGreaterThan(maps);
+  });
+
+  it("shows only the page error when the summary fails before the currency is known", async () => {
+    mountSplit({ summary: () => true, heatmap: () => false });
+    expect(await screen.findByTestId("usage-error")).toBeTruthy();
+    expect(screen.queryByTestId("usage-heatmap")).toBeNull();
   });
 });

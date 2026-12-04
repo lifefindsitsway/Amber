@@ -3,7 +3,8 @@ import { join } from "node:path";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { THEMES, type Theme } from "../../src/shared/dto/settings.ts";
 import { encodeModelKey } from "../../src/shared/dto/usage-analytics.ts";
-import { beijing } from "../fixtures/usage/builders.ts";
+import { beijing, SCENARIO_NOW } from "../fixtures/usage/builders.ts";
+import { usageReply } from "../fixtures/usage/handler.ts";
 import { SCENARIOS, type ScenarioId } from "../fixtures/usage/scenarios.ts";
 import { installMockBackend } from "./mock-backend.ts";
 import { installUsageMock, setSidebarWidth, setTheme } from "./mock-usage.ts";
@@ -218,6 +219,233 @@ test("a failing server shows the error with a retry", async ({ page }) => {
   await open(page, "/usage", "error");
   await expect(page.getByRole("alert")).toBeVisible();
   await expect(page.getByRole("button", { name: "重试" })).toBeVisible();
+});
+
+// Heat map --------------------------------------------------------------------------------------
+
+/** The page at the scenarios' own "now", so the heat map's year ends on the fixture's last day. */
+async function openAtScenarioNow(page: Page, path: string, scenario: ScenarioId, options: { width?: number; sidebar?: number; theme?: Theme } = {}): Promise<void> {
+  await page.clock.setFixedTime(SCENARIO_NOW);
+  await open(page, path, scenario, options);
+}
+
+const heatmapCell = (page: Page, date: string): Locator => page.locator(`[data-testid="usage-heatmap-cell"][data-date="${date}"]`);
+const scroller = (page: Page): Locator => page.getByTestId("usage-heatmap-scroller");
+
+async function scrollState(page: Page): Promise<{ left: number; max: number }> {
+  return scroller(page).evaluate((element) => ({ left: element.scrollLeft, max: element.scrollWidth - element.clientWidth }));
+}
+
+for (const theme of THEMES) {
+  test(`the heat map sits between the summary and the analysis with its own colour steps · ${theme}`, async ({ page }) => {
+    await openAtScenarioNow(page, "/usage", "year", { theme });
+    await expect(page.getByTestId("usage-heatmap-grid")).toBeVisible();
+    await expect(page.getByTestId("usage-analysis")).toBeVisible();
+    const summary = await box(page.getByTestId("usage-summary"));
+    const heat = await box(page.getByTestId("usage-heatmap"));
+    const analysis = await box(page.getByTestId("usage-analysis"));
+    expect(heat.y).toBeGreaterThan(summary.y + summary.height - TOLERANCE_PX);
+    expect(analysis.y).toBeGreaterThan(heat.y + heat.height - TOLERANCE_PX);
+    // A desktop width fits all 53 weeks without scrolling.
+    const state = await scrollState(page);
+    expect(state.max).toBeLessThanOrEqual(0);
+    // Each level paints its own theme colour, and the five steps are distinct.
+    const colours = await page.evaluate(() => {
+      const styles = getComputedStyle(document.documentElement);
+      return [0, 1, 2, 3, 4].map((level) => styles.getPropertyValue(`--usage-heat-${level}`).trim());
+    });
+    expect(new Set(colours).size).toBe(5);
+    for (const level of [0, 1, 2, 3, 4]) {
+      const cell = page.locator(`[data-testid="usage-heatmap-cell"][data-level="${level}"]`).first();
+      await expect(cell).toBeVisible();
+      const painted = await cell.evaluate((element) => getComputedStyle(element).backgroundColor);
+      const expected = await page.evaluate((hex) => {
+        const probe = document.createElement("span");
+        probe.style.background = hex;
+        document.body.append(probe);
+        const value = getComputedStyle(probe).backgroundColor;
+        probe.remove();
+        return value;
+      }, colours[level] as string);
+      expect(painted, `level ${level}`).toBe(expected);
+    }
+    await shoot(page, `heatmap-1280-${theme}`);
+  });
+}
+
+test("the heat map's squares grow with the card and stay square, from 6 to 28 px, spanning the card without a scroll bar", async ({ page }) => {
+  for (const [width, sidebar] of [[1920, 240], [1600, 240], [1280, 240], [1024, 240]] as const) {
+    await openAtScenarioNow(page, "/usage", "year", { width, sidebar });
+    const cell = await box(heatmapCell(page, "2026-11-06"));
+    expect(Math.abs(cell.width - cell.height)).toBeLessThan(TOLERANCE_PX);
+    expect(cell.width).toBeGreaterThanOrEqual(6 - TOLERANCE_PX);
+    expect(cell.width).toBeLessThanOrEqual(28 + TOLERANCE_PX);
+    const next = await box(heatmapCell(page, "2026-10-30"));
+    const gap = cell.width >= 20 - TOLERANCE_PX ? 4 : cell.width >= 10 - TOLERANCE_PX ? 3 : 2;
+    const pitch = cell.width + gap;
+    expect(Math.abs(cell.x - next.x - pitch)).toBeLessThan(TOLERANCE_PX);
+    // No wide empty strip beside the year: what is left over is less than one column, split evenly.
+    const card = await box(page.getByTestId("usage-heatmap"));
+    const grid = await box(page.getByTestId("usage-heatmap-grid"));
+    const labels = await box(page.getByTestId("usage-heatmap-weekdays"));
+    const left = labels.x - card.x;
+    const right = card.x + card.width - (grid.x + grid.width);
+    expect(right - left).toBeLessThan(pitch + TOLERANCE_PX);
+    const overflow = await scroller(page).evaluate((element) => element.scrollWidth - element.clientWidth);
+    expect(overflow).toBeLessThanOrEqual(0);
+  }
+});
+
+test("a narrow card scrolls the weeks inside it: newest first, the weekday labels outside, the user's place kept", async ({ page }) => {
+  await openAtScenarioNow(page, "/usage", "year", { width: 768, sidebar: 400 });
+  await expect(page.getByTestId("usage-heatmap-grid")).toBeVisible();
+  const initial = await scrollState(page);
+  expect(initial.max).toBeGreaterThan(0);
+  expect(initial.left).toBeGreaterThanOrEqual(initial.max - 1);
+  await expect(heatmapCell(page, "2026-11-06")).toBeInViewport();
+  const labels = await box(page.getByTestId("usage-heatmap-weekdays"));
+  const area = await box(scroller(page));
+  expect(labels.x + labels.width).toBeLessThanOrEqual(area.x + TOLERANCE_PX);
+
+  // The user scrolls back in time; re-renders (a hover, the table view, the simulation) leave it there.
+  await scroller(page).evaluate((element) => element.scrollTo({ left: 120 }));
+  await expect.poll(async () => (await scrollState(page)).left).toBe(120);
+  await heatmapCell(page, "2026-02-18").hover();
+  await expect(page.getByTestId("usage-heatmap-tooltip").first()).toBeVisible();
+  await page.getByTestId("usage-table-toggle").click();
+  await page.getByTestId("usage-range").getByRole("radio", { name: "30 天" }).click();
+  await expect(page).toHaveURL(/range=30d/);
+  await expect(page.getByTestId("usage-summary-grid")).toBeVisible();
+  expect((await scrollState(page)).left).toBe(120);
+  const stayed = await box(page.getByTestId("usage-heatmap-weekdays"));
+  expect(Math.abs(stayed.x - labels.x)).toBeLessThan(TOLERANCE_PX);
+
+  // Folding and unfolding the sidebar keeps the weeks in view.
+  await page.getByTestId("sidebar").getByRole("button", { name: "折叠侧栏" }).click();
+  await expect.poll(async () => (await box(scroller(page))).width).toBeGreaterThan(area.width + 50);
+  // A wider scroller may have less room to scroll; it then rests at its end, as near as it can get.
+  const folded = await scrollState(page);
+  expect(folded.left).toBe(Math.min(120, folded.max));
+  await page.getByRole("button", { name: "展开侧栏" }).click();
+  await expect.poll(async () => (await box(scroller(page))).width).toBeLessThan(area.width + TOLERANCE_PX);
+  expect((await scrollState(page)).left).toBe(120);
+});
+
+test("a new Beijing day redraws the heat map without moving the weeks the user is looking at", async ({ page }) => {
+  await page.clock.setFixedTime(beijing(2026, 11, 8, 23, 59));
+  await open(page, "/usage", "year", { width: 768, sidebar: 400 });
+  await expect(heatmapCell(page, "2026-11-08")).toBeVisible();
+  await expect(heatmapCell(page, "2026-11-09")).toHaveCount(0);
+  // Smaller squares leave less to scroll at this width: stop part-way, short of the end.
+  await scroller(page).evaluate((element) => element.scrollTo({ left: 100 }));
+  await expect.poll(async () => (await scrollState(page)).left).toBe(100);
+  const watched = heatmapCell(page, "2026-03-04");
+  const before = await box(watched);
+  // Past midnight, the page is shown again: the window moves on to the new week.
+  await page.clock.setFixedTime(beijing(2026, 11, 9, 0, 1));
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(heatmapCell(page, "2026-11-09")).toHaveCount(1);
+  await expect(heatmapCell(page, "2025-11-03")).toHaveCount(0);
+  const after = await box(watched);
+  expect(Math.abs(after.x - before.x)).toBeLessThan(TOLERANCE_PX);
+});
+
+test("the keyboard moves through the heat map, scrolls a square into view and the tooltip is never clipped", async ({ page }) => {
+  await openAtScenarioNow(page, "/usage", "year", { width: 768, sidebar: 400 });
+  const today = heatmapCell(page, "2026-11-06");
+  await expect(today).toHaveAttribute("tabindex", "0");
+  await today.focus();
+  const tooltip = page.getByTestId("usage-heatmap-tooltip").first();
+  await expect(tooltip).toContainText("2026 年 11 月 6 日 周五");
+  await page.keyboard.press("Home");
+  const first = heatmapCell(page, "2025-11-07");
+  await expect(first).toBeFocused();
+  await expect(first).toBeInViewport();
+  expect((await scrollState(page)).left).toBeLessThan(10);
+  await expect(tooltip).toContainText("2025 年 11 月 7 日 周五");
+  // The tooltip is portalled: outside the scroller, inside the window, never cut off by the card.
+  expect(await tooltip.evaluate((element) => element.closest('[data-testid="usage-heatmap-scroller"]') === null)).toBe(true);
+  const tip = await box(tooltip);
+  const viewport = page.viewportSize() as { width: number; height: number };
+  expect(tip.x).toBeGreaterThanOrEqual(0);
+  expect(tip.x + tip.width).toBeLessThanOrEqual(viewport.width);
+  await page.keyboard.press("End");
+  await expect(today).toBeFocused();
+  await expect(today).toBeInViewport();
+  await page.keyboard.press("PageUp");
+  await expect(heatmapCell(page, "2026-10-09")).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(heatmapCell(page, "2026-10-10")).toBeFocused();
+  // Focus and selection look different: the focus ring is an outline, the opened day a ring.
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(/granularity=hour/);
+  const opened = heatmapCell(page, "2026-10-10");
+  await expect(opened).toHaveAttribute("aria-selected", "true");
+  await expect(opened).toBeFocused();
+  const look = await opened.evaluate((element) => ({ outline: getComputedStyle(element).outlineStyle, shadow: getComputedStyle(element).boxShadow }));
+  expect(look.shadow).not.toBe("none");
+  expect(look.outline).not.toBe("none");
+});
+
+test("a click on a day opens its hourly trend; the breadcrumb climbs and Back returns to before the click", async ({ page }) => {
+  await openAtScenarioNow(page, "/usage?range=30d&view=models", "year");
+  await expect(page.getByTestId("usage-model-row").first()).toBeVisible();
+  await expect(page).toHaveURL(/currency=CNY/);
+  const before = page.url();
+  await heatmapCell(page, "2026-11-05").click();
+  await expect(page).toHaveURL(new RegExp(`from=${beijing(2026, 11, 5)}&to=${beijing(2026, 11, 6)}`));
+  await expect(page).toHaveURL(/range=custom/);
+  await expect(page).toHaveURL(/granularity=hour/);
+  expect(page.url()).not.toContain("view=models");
+  await expect(page.getByTestId("usage-tab-trend")).toHaveAttribute("data-state", "active");
+  await expect(page.getByTestId("usage-breadcrumb")).toContainText("11-05");
+  await page.getByTestId("usage-breadcrumb-back").click();
+  await expect(page).toHaveURL(/granularity=day/);
+  await page.goBack();
+  await expect(page).toHaveURL(/granularity=hour/);
+  await page.goBack();
+  expect(page.url()).toBe(before);
+  await expect(page.getByTestId("usage-tab-models")).toHaveAttribute("data-state", "active");
+});
+
+test("按日期查看 opens any day up to today with Enter and hands the focus back", async ({ page }) => {
+  await openAtScenarioNow(page, "/usage", "year");
+  const trigger = page.getByTestId("usage-heatmap-by-date");
+  await expect(trigger).toBeVisible();
+  expect((await box(trigger)).height).toBeLessThanOrEqual(28 + TOLERANCE_PX);
+  await trigger.click();
+  const input = page.getByTestId("usage-heatmap-date-input");
+  await expect(input).toBeFocused();
+  await expect(input).toHaveAttribute("max", "2026-11-06");
+  await input.fill("2026-10-21");
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(new RegExp(`from=${beijing(2026, 10, 21)}&to=${beijing(2026, 10, 22)}`));
+  await expect(page.getByTestId("usage-heatmap-date-popover")).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+  await expect(heatmapCell(page, "2026-10-21")).toHaveAttribute("aria-selected", "true");
+});
+
+test("the heat map fails on its own, beside a working summary, and retries on its own", async ({ page }) => {
+  await page.clock.setFixedTime(SCENARIO_NOW);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await installMockBackend(page);
+  const scenario = SCENARIOS.year();
+  let failHeatmap = true;
+  await page.route("**/api/usage/**", async (route) => {
+    const url = new URL(route.request().url());
+    const reply = usageReply(scenario, `${url.pathname}${url.search}`);
+    if (reply === undefined) return route.fallback();
+    const heat = url.pathname.endsWith("/summary") && url.searchParams.get("granularity") === "day" && url.searchParams.get("range") === "custom";
+    if (heat && failHeatmap) return route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: { class: "internal", code: "internal", retryDisposition: "never", userMessage: "" } }) });
+    return route.fulfill({ status: reply.status, contentType: "application/json", body: JSON.stringify(reply.body) });
+  });
+  await page.goto("/usage");
+  const error = page.getByTestId("usage-heatmap-error");
+  await expect(error).toBeVisible();
+  await expect(page.getByTestId("usage-summary-grid")).toBeVisible();
+  failHeatmap = false;
+  await error.getByRole("button", { name: "重试" }).click();
+  await expect(page.getByTestId("usage-heatmap-grid")).toBeVisible();
 });
 
 // Screenshots -----------------------------------------------------------------------------------

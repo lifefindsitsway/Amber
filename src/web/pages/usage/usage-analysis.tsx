@@ -29,12 +29,15 @@ export function UsageAnalysisPanel(props: {
   modelKey: string | undefined;
   versionLabels: CredentialVersionLabels;
   stale: boolean;
+  /** Whether the trend shows as a table; kept by the page so that opening a day or a bucket keeps it. */
+  table: boolean;
+  onTable: (table: boolean) => void;
   onPatch: (patch: UsagePatch) => void;
   onDrill: (drill: UsageDrill) => void;
   onCurrency: (currency: PriceCurrency) => void;
 }) {
   const { t } = useTranslation();
-  const [table, setTable] = useState(false);
+  const { table } = props;
   const [sort, setSort] = useState<ModelSort>("cost");
   const { response } = props;
   const setModelFilter = (modelKey: string): void => props.onPatch({ modelKey });
@@ -85,7 +88,7 @@ export function UsageAnalysisPanel(props: {
                   aria-pressed={table}
                   aria-label={t("usage.analysis.table")}
                   data-testid="usage-table-toggle"
-                  onClick={() => setTable(!table)}
+                  onClick={() => props.onTable(!table)}
                 >
                   <Table2 size={16} aria-hidden="true" />
                 </button>

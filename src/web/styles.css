@@ -158,6 +158,45 @@ html[data-theme="parchment"] {
 }
 
 /*
+ * Heat map of daily calls: one green hue stepped by lightness, level 0 being a day without calls.
+ * Each step sits further from the panel the map is drawn on than the one before (lighter grounds
+ * darken toward deep green, the dark theme brightens toward a light green), the empty step stays
+ * visible on the panel and the deepest step clears 3:1 against it. The squares are small, so the
+ * exact value of every day is also in its tooltip, its accessible name and the date field.
+ */
+:root {
+  --usage-heat-0: #e8e6e0;
+  --usage-heat-1: #a8dcae;
+  --usage-heat-2: #5fbf6e;
+  --usage-heat-3: #2f9a46;
+  --usage-heat-4: #1b6b32;
+}
+
+.dark {
+  --usage-heat-0: #302e2b;
+  --usage-heat-1: #1f4a2a;
+  --usage-heat-2: #23743a;
+  --usage-heat-3: #2ea44f;
+  --usage-heat-4: #56d364;
+}
+
+html[data-theme="bean-green"] {
+  --usage-heat-0: #a8d0ae;
+  --usage-heat-1: #79b884;
+  --usage-heat-2: #4c975a;
+  --usage-heat-3: #2a743a;
+  --usage-heat-4: #12501f;
+}
+
+html[data-theme="parchment"] {
+  --usage-heat-0: #ddd0b3;
+  --usage-heat-1: #a9cc94;
+  --usage-heat-2: #6aa865;
+  --usage-heat-3: #3a8445;
+  --usage-heat-4: #1d5a2a;
+}
+
+/*
  * Speaker colours: eight slots, each a text/line colour (-fg) and a soft fill (-bg) that
  * carries the letter avatar, in the same order in every theme. Even slots are the deeper,
  * saturated steps and odd slots the lighter ones, so neighbours in the order differ in
