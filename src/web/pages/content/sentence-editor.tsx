@@ -1,5 +1,5 @@
 import { CaseSensitive, ChevronDown, ChevronUp, Replace, Search, Undo2, X } from "lucide-react";
-import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
+import { memo, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
 import { useTranslation } from "react-i18next";
 import { DRAFT_BATCH_UNDO_DEPTH } from "../../../shared/defaults.ts";
 import { removeSentencesWithParagraphs } from "../../../shared/paragraph-marks.ts";
@@ -36,15 +36,22 @@ export interface SentenceItem {
   paragraphStart?: boolean;
 }
 
-/** One undoable batch: the items before it, and what it did when the caller named it. */
+/**
+ * One undoable batch: the items before and after it, and what it did when the caller named it.
+ * `after` tells whether anything changed since: only then may undoing put `before` back without
+ * losing later edits.
+ */
 interface UndoEntry<S> {
-  items: readonly S[];
+  before: readonly S[];
+  after: readonly S[];
   label: string | undefined;
 }
 
 /** Combos the editor answers itself while focus is inside it; outside, the browser's own find stays. */
 const FIND_COMBOS = new Set(["Ctrl+F", "Meta+F"]);
 const REPLACE_COMBOS = new Set(["Ctrl+H", "Meta+H"]);
+/** Undo without Shift; with Shift (redo) it always stays the input's. */
+const UNDO_COMBOS = new Set(["Ctrl+Z", "Meta+Z"]);
 
 const matchKey = (match: TextMatch): string => `${match.index}:${match.start}`;
 
@@ -97,6 +104,11 @@ export interface SentenceEditorProps<S extends SentenceItem> {
   commitNote?: ReactNode;
   /** Notices under the toolbar. */
   notices?: ReactNode;
+  /**
+   * Short states shown after the save state in the toolbar, for what comes and goes while typing:
+   * a notice under the toolbar would move every sentence when it appears.
+   */
+  statusExtra?: ReactNode;
   testId?: string;
   /**
    * A column before each sentence's input (the transcript editor's speaker column); absent =
@@ -135,6 +147,13 @@ export interface SentenceEditorProps<S extends SentenceItem> {
    * it and says so to assistive technology. Absent = no paragraph structure shown (a translation).
    */
   paragraphStarts?: readonly boolean[];
+  /** Shown in the input of a sentence without text; never part of the text. */
+  emptyPlaceholder?: string;
+  /**
+   * Controls inside the input of a sentence whose text is blank, at its right edge, laid over the
+   * input so emptying a sentence moves nothing. Must be stable.
+   */
+  renderEmptyActions?: (item: S, index: number) => ReactNode;
 }
 
 /** What a caller may do to the editor from outside: undoable batch changes and scrolling. */
@@ -150,6 +169,11 @@ export interface SentenceEditorHandle<S extends SentenceItem> {
    * for a sentence a filter hides.
    */
   focusSentence(index: number): void;
+  /**
+   * Scrolls the sentence at this original index into view and focuses its input with the caret at
+   * `caret` (a UTF-16 offset into its text). Does nothing for a sentence a filter hides.
+   */
+  focusSentenceAt(index: number, caret: number): void;
   /** Whether any undo step would put back items that satisfy `test`. */
   hasUndo(test: (items: readonly S[]) => boolean): boolean;
   /**
@@ -202,6 +226,18 @@ export function SentenceEditor<S extends SentenceItem>(props: SentenceEditorProp
 
   const filler = useFillerState(scopeTexts, panel.open && panel.mode === "filler" && props.fillers, props.deleteWholeSentences);
 
+  // Sentences added or removed shift every index after them: the filler picks and the current
+  // hit, which are kept by index, start over.
+  const itemCount = items.length;
+  const resetFiller = filler.reset;
+  const countSeen = useRef(itemCount);
+  useEffect(() => {
+    if (countSeen.current === itemCount) return;
+    countSeen.current = itemCount;
+    resetFiller();
+    setCurrent(0);
+  }, [itemCount, resetFiller]);
+
   const hitRows = useMemo(() => {
     if (panel.mode === "filler") return new Set(filler.visibleHits.map((hit) => hit.index));
     return new Set(matches.map((match) => match.index));
@@ -247,17 +283,30 @@ export function SentenceEditor<S extends SentenceItem>(props: SentenceEditorProp
 
   const batch = (next: readonly S[], label?: string): void => {
     const before = latest.current.items;
-    setUndo((stack) => [...stack, { items: before, label }].slice(-DRAFT_BATCH_UNDO_DEPTH));
+    setUndo((stack) => [...stack, { before, after: next, label }].slice(-DRAFT_BATCH_UNDO_DEPTH));
     latest.current.onItemsChange(next);
   };
+  /**
+   * Puts back the items before the newest step. A snapshot is put back as it was: nothing about
+   * it is worked out again, so edits made after the step go with it; callers ask first then.
+   */
   const undoLast = (): void => {
     const previous = undoNow.current.at(-1);
     if (previous === undefined) return;
     setUndo((stack) => stack.slice(0, -1));
-    // A snapshot is put back as it was: nothing about it is worked out again.
-    props.onItemsChange(previous.items);
+    latest.current.onItemsChange(previous.before);
   };
   const undoLabel = undo.at(-1)?.label;
+  // Nothing changed since the newest step: undoing it loses nothing. Identity, not content: any
+  // edit makes a new array.
+  const undoClean = undo.at(-1)?.after === items;
+
+  // A conflict means the draft may be replaced by the one another window saved: no step may put
+  // back a draft from before that.
+  const conflicted = props.sync.conflict !== undefined;
+  useEffect(() => {
+    if (conflicted) setUndo(() => []);
+  }, [conflicted, setUndo]);
 
   useImperativeHandle(
     props.handleRef,
@@ -271,10 +320,15 @@ export function SentenceEditor<S extends SentenceItem>(props: SentenceEditorProp
         reveal(index);
         enterSentence(index);
       },
-      hasUndo: (test) => undoNow.current.some((entry) => test(entry.items)),
+      focusSentenceAt: (index, caret) => {
+        if (latest.current.visible?.has(index) === false) return;
+        reveal(index);
+        enterSentence(index, { start: caret, end: caret });
+      },
+      hasUndo: (test) => undoNow.current.some((entry) => test(entry.before)),
       dropUndo: (test) => {
         setUndo((stack) => {
-          const newest = stack.findLastIndex((entry) => test(entry.items));
+          const newest = stack.findLastIndex((entry) => test(entry.before));
           return newest < 0 ? stack : stack.slice(newest + 1);
         });
       },
@@ -300,7 +354,16 @@ export function SentenceEditor<S extends SentenceItem>(props: SentenceEditorProp
   const onEditorKey = (event: KeyboardEvent<HTMLDivElement>): void => {
     if (event.nativeEvent.isComposing) return;
     const combo = blockedComboOf(event.nativeEvent);
-    if (FIND_COMBOS.has(combo)) {
+    if (UNDO_COMBOS.has(combo)) {
+      // The newest batch step, while nothing changed after it; otherwise the input's own undo.
+      // Fields that are not sentences (find, replace, split time) keep theirs.
+      const target = event.target;
+      const field = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || (target instanceof HTMLElement && target.isContentEditable);
+      const sentence = target instanceof HTMLTextAreaElement && target.closest("[data-sentence-index]") !== null;
+      if ((field && !sentence) || busyNow.current || undoNow.current.at(-1)?.after !== latest.current.items) return;
+      event.preventDefault();
+      undoLast();
+    } else if (FIND_COMBOS.has(combo)) {
       event.preventDefault();
       openPanel("find", false);
     } else if (REPLACE_COMBOS.has(combo)) {
@@ -341,7 +404,8 @@ export function SentenceEditor<S extends SentenceItem>(props: SentenceEditorProp
     batch(withTexts(items, applyDelete(texts, chosen)));
   };
   const applyFillers = (): void => {
-    const remove = new Set(filler.deleteWhole ? filler.whole : []);
+    // Whole-sentence deletion never leaves the draft without a sentence (it is offered off then).
+    const remove = new Set(filler.deleteWhole && filler.whole.length < items.length ? filler.whole : []);
     const cuts = filler.checkedHits.filter((hit) => !remove.has(hit.index));
     const cut = withTexts(items, applyDelete(texts, cuts));
     // A deleted sentence that opened a paragraph hands that on to the next one kept, so the rest
@@ -404,6 +468,7 @@ export function SentenceEditor<S extends SentenceItem>(props: SentenceEditorProp
     <div ref={container} className="flex h-full min-h-0 flex-col" onKeyDown={onEditorKey} data-testid={props.testId ?? "sentence-editor"}>
       <div className="flex flex-wrap items-center gap-2 border-b border-line px-4 py-2" role="toolbar" aria-label={t("editor.find.panel")}>
         <SaveStatus sync={props.sync} onRetry={props.onRetry} />
+        {props.statusExtra}
         <div className="ml-auto flex flex-wrap items-center gap-2">
           <Button
             size="sm"
@@ -416,18 +481,34 @@ export function SentenceEditor<S extends SentenceItem>(props: SentenceEditorProp
             {t("editor.toolbar.find")}
           </Button>
           {props.toolbarExtra}
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={undo.length === 0 || busy}
-            title={undoLabel === undefined ? t("editor.toolbar.undoHint") : t("editor.toolbar.undoLabeled", { label: undoLabel })}
-            {...(undoLabel === undefined ? {} : { "aria-label": t("editor.toolbar.undoLabeled", { label: undoLabel }) })}
-            onClick={undoLast}
-            data-testid="editor-undo"
-          >
-            <Undo2 size={14} />
-            {t("editor.toolbar.undo")}
-          </Button>
+          {undo.length === 0 || undoClean ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={undo.length === 0 || busy}
+              title={undoLabel === undefined ? t("editor.toolbar.undoHint") : t("editor.toolbar.undoLabeled", { label: undoLabel })}
+              {...(undoLabel === undefined ? {} : { "aria-label": t("editor.toolbar.undoLabeled", { label: undoLabel }) })}
+              onClick={undoLast}
+              data-testid="editor-undo"
+            >
+              <Undo2 size={14} />
+              {t("editor.toolbar.undo")}
+            </Button>
+          ) : (
+            // Edits followed the step: the second press names what else is lost.
+            <TwoStepButton
+              size="sm"
+              variant="ghost"
+              icon={<Undo2 size={14} />}
+              label={t("editor.toolbar.undo")}
+              confirmLabel={t("editor.toolbar.undoDiscard")}
+              onConfirm={undoLast}
+              disabled={busy}
+              resetKey={undo.length}
+              title={t("editor.toolbar.undoDiscardHint")}
+              data-testid="editor-undo"
+            />
+          )}
           <TwoStepButton
             size="sm"
             label={t("editor.toolbar.discard")}
@@ -528,6 +609,7 @@ export function SentenceEditor<S extends SentenceItem>(props: SentenceEditorProp
             <FillerSection
               state={filler}
               texts={texts}
+              total={items.length}
               deleteWholeSentences={props.deleteWholeSentences}
               disabled={busy}
               onApply={applyFillers}
@@ -556,6 +638,8 @@ export function SentenceEditor<S extends SentenceItem>(props: SentenceEditorProp
             renderSource={props.renderSource}
             renderLead={props.renderLead}
             rowActions={props.rowActions}
+            emptyPlaceholder={props.emptyPlaceholder}
+            renderEmptyActions={props.renderEmptyActions}
             textLabel={props.textLabel}
             onText={onText}
             onActive={setActive}
@@ -843,12 +927,24 @@ function useFillerState(texts: readonly string[], enabled: boolean, deleteWholeS
   };
 }
 
-function FillerSection(props: { state: FillerState; texts: readonly string[]; deleteWholeSentences: boolean; disabled: boolean; onApply: () => void; onGo: (hit: FillerHit) => void }) {
+function FillerSection(props: {
+  state: FillerState;
+  texts: readonly string[];
+  /** How many sentences the draft has, hidden ones included. */
+  total: number;
+  deleteWholeSentences: boolean;
+  disabled: boolean;
+  onApply: () => void;
+  onGo: (hit: FillerHit) => void;
+}) {
   const { t } = useTranslation();
   const { state } = props;
   const [reviewing, setReviewing] = useState(false);
   const counts = fillerCounts(state.hits);
-  const sentences = state.deleteWhole ? state.whole.length : 0;
+  // Deleting every sentence would leave nothing to commit: the option is off then.
+  const wholeAll = state.whole.length >= props.total;
+  const wholeReasonId = useId();
+  const sentences = state.deleteWhole && !wholeAll ? state.whole.length : 0;
   const nothing = state.checkedHits.length === 0 && sentences === 0;
   return (
     <div className="flex flex-col gap-2" data-testid="filler-section">
@@ -898,17 +994,26 @@ function FillerSection(props: { state: FillerState; texts: readonly string[]; de
         </ul>
       ) : null}
       {state.whole.length === 0 ? null : props.deleteWholeSentences ? (
-        <label className="flex items-center gap-2">
-          <Checkbox
-            checked={state.deleteWhole}
-            onChange={(event) => {
-              setReviewing(false);
-              state.setDeleteWhole(event.target.checked);
-            }}
-            data-testid="filler-whole"
-          />
-          {t("editor.filler.whole", { count: state.whole.length })}
-        </label>
+        <div className="flex flex-col gap-1">
+          <label className={`flex items-center gap-2 ${wholeAll ? "text-muted" : ""}`}>
+            <Checkbox
+              checked={state.deleteWhole && !wholeAll}
+              disabled={wholeAll}
+              {...(wholeAll ? { "aria-describedby": wholeReasonId } : {})}
+              onChange={(event) => {
+                setReviewing(false);
+                state.setDeleteWhole(event.target.checked);
+              }}
+              data-testid="filler-whole"
+            />
+            {t("editor.filler.whole", { count: state.whole.length })}
+          </label>
+          {wholeAll ? (
+            <p id={wholeReasonId} className="text-note text-muted" data-testid="filler-whole-blocked">
+              {t("editor.filler.wholeAll")}
+            </p>
+          ) : null}
+        </div>
       ) : (
         <p className="text-note text-muted" data-testid="filler-whole-skipped">
           {t("editor.filler.wholeSkipped", { count: state.whole.length })}
@@ -963,6 +1068,8 @@ interface RowProps<S extends SentenceItem> {
   renderSource: ((item: S, index: number) => ReactNode) | undefined;
   renderLead: ((item: S, index: number) => ReactNode) | undefined;
   rowActions: ((item: S, index: number) => ReactNode) | undefined;
+  emptyPlaceholder: string | undefined;
+  renderEmptyActions: ((item: S, index: number) => ReactNode) | undefined;
   textLabel: (item: S, index: number) => string;
   onText: (index: number, text: string) => void;
   onActive: (index: number) => void;
@@ -976,18 +1083,35 @@ interface RowProps<S extends SentenceItem> {
 const SentenceRow = memo(function SentenceRow<S extends SentenceItem>(props: RowProps<S>) {
   const { item, index } = props;
   const ring = props.isCurrentHit ? "ring-2 ring-accent/70" : props.isActive ? "ring-1 ring-accent/35" : "";
-  const input = (
+  const emptyActions = props.renderEmptyActions !== undefined && item.text.trim() === "" ? props.renderEmptyActions(item, index) : null;
+  // Room on the right for the actions laid over a blank input, so the placeholder stays clear of them.
+  const inset = emptyActions === null ? "px-2" : "pl-2 pr-44 @max-[400px]/line:pr-16";
+  const textarea = (
     <textarea
       aria-label={props.textLabel(item, index)}
       aria-invalid={props.invalid}
       {...(props.paragraphStart ? { "aria-description": props.paragraphLabel } : {})}
-      className={`min-h-8 w-full resize-none rounded border bg-surface px-2 py-1 leading-6 text-ink [field-sizing:content] focus-visible:outline-2 focus-visible:outline-accent ${props.layout === "bilingual" ? "text-[15px]" : "text-sm"} ${props.invalid ? "border-danger" : "border-line"}`}
+      className={`block min-h-8 w-full resize-none rounded border bg-surface py-1 leading-6 text-ink [field-sizing:content] placeholder:text-muted focus-visible:outline-2 focus-visible:outline-accent ${inset} ${props.layout === "bilingual" ? "text-[15px]" : "text-sm"} ${props.invalid ? "border-danger" : "border-line"}`}
       rows={1}
       value={item.text}
+      {...(props.emptyPlaceholder === undefined ? {} : { placeholder: props.emptyPlaceholder })}
       onChange={(event) => props.onText(index, event.target.value)}
       onFocus={() => props.onActive(index)}
     />
   );
+  const input =
+    props.renderEmptyActions === undefined ? (
+      textarea
+    ) : (
+      <div className="@container/line relative min-w-0 flex-1">
+        {textarea}
+        {emptyActions === null ? null : (
+          <div className="absolute inset-y-0 right-1 flex items-center gap-0.5" data-row-control="" data-testid="empty-line-actions">
+            {emptyActions}
+          </div>
+        )}
+      </div>
+    );
   const lead = props.renderLead === undefined ? null : <div className="shrink-0" data-row-control="">{props.renderLead(item, index)}</div>;
   const bilingualBody = (
     <>

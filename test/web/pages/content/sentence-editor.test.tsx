@@ -415,7 +415,7 @@ describe("SentenceEditor extensions", () => {
       fireEvent.click(undo);
       expect(rowTexts()).toEqual(["甲", "乙"]);
       expect(undo.disabled).toBe(true);
-      expect(undo.getAttribute("title")).toBe("撤销上一次批量修改（全部替换、删除所选、语气词清理）");
+      expect(undo.getAttribute("title")).toBe("撤销上一次批量修改（如全部替换、语气词清理、拆句、并句、删除空行）");
     });
 
     it("refuses a batch while the editor is busy", () => {
@@ -875,5 +875,183 @@ describe("SentenceEditor 放弃草稿", () => {
   it("shows the discard under way", () => {
     const { button } = renderDiscard({ ...SAVED, phase: "discarding" });
     expect(button.getAttribute("aria-busy")).toBe("true");
+  });
+});
+
+describe("SentenceEditor undo after later edits", () => {
+  interface Control {
+    handle: { current: SentenceEditorHandle<Item> | null };
+    setSync?: (sync: DraftSyncSnapshot) => void;
+  }
+
+  function Undoable(props: { texts: string[]; control: Control; onItems?: (items: readonly Item[]) => void }) {
+    const [items, setItems] = useState<readonly Item[]>(() => props.texts.map((text, index) => ({ id: `s${index + 1}`, text })));
+    const [sync, setSync] = useState(SAVED);
+    props.control.setSync = setSync;
+    return (
+      <SentenceEditor
+        items={items}
+        onItemsChange={(next) => {
+          setItems(next);
+          props.onItems?.(next);
+        }}
+        keyOf={keyOf}
+        renderHeader={header}
+        textLabel={label}
+        layout="compact"
+        fillers
+        deleteWholeSentences
+        sync={sync}
+        onRetry={vi.fn()}
+        onLoadLatest={vi.fn()}
+        onKeepMine={vi.fn()}
+        onDiscard={vi.fn()}
+        onExit={vi.fn()}
+        onCommit={vi.fn()}
+        busy={false}
+        handleRef={props.control.handle}
+      />
+    );
+  }
+
+  function setupUndo(texts: string[]) {
+    mockApi({});
+    const control: Control = { handle: { current: null } };
+    renderApp(<Undoable texts={texts} control={control} />);
+    const step = (next: string[], name: string): void =>
+      act(() => control.handle.current?.applyBatch(next.map((text, index) => ({ id: `s${index + 1}`, text })), name));
+    return { control, step };
+  }
+
+  /** Presses a key in an element; `true` when the editor took it (the default was prevented). */
+  const press = (element: HTMLElement, init: { key: string; code: string; ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean }): boolean => !fireEvent.keyDown(element, init);
+  const ctrlZ = { key: "z", code: "KeyZ", ctrlKey: true };
+
+  it("takes back the newest step with Ctrl/⌘+Z while nothing changed since, one step at a time", () => {
+    const { step } = setupUndo(["零"]);
+    step(["一"], "第一步");
+    step(["二"], "第二步");
+    expect(press(screen.getByLabelText("s1"), ctrlZ)).toBe(true);
+    expect(values()).toEqual(["一"]);
+    expect(press(screen.getByLabelText("s1"), { key: "z", code: "KeyZ", metaKey: true })).toBe(true);
+    expect(values()).toEqual(["零"]);
+    // Nothing left: the key is the input's again.
+    expect(press(screen.getByLabelText("s1"), ctrlZ)).toBe(false);
+    expect((screen.getByTestId("editor-undo") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("the toolbar takes a step back at once while nothing changed since", () => {
+    const { step } = setupUndo(["零"]);
+    step(["一"], "第一步");
+    fireEvent.click(screen.getByTestId("editor-undo"));
+    expect(values()).toEqual(["零"]);
+  });
+
+  it("leaves Ctrl/⌘+Z to the input once typing followed, and asks twice on the toolbar before dropping that typing", () => {
+    const { step } = setupUndo(["零", "甲"]);
+    step(["一", "甲"], "第一步");
+    fireEvent.change(screen.getByLabelText("s2"), { target: { value: "甲乙" } });
+    expect(press(screen.getByLabelText("s2"), ctrlZ)).toBe(false);
+    expect(values()).toEqual(["一", "甲乙"]);
+    const undo = screen.getByTestId("editor-undo");
+    expect(undo.getAttribute("title")).toBe("这一步之后还有修改，撤销这一步会把之后的修改一并丢弃");
+    fireEvent.click(undo);
+    expect(screen.getByRole("button", { name: "撤销并丢弃之后的修改" })).toBe(undo);
+    expect(values()).toEqual(["一", "甲乙"]);
+    passTwoStepGuard();
+    fireEvent.click(undo);
+    expect(values()).toEqual(["零", "甲"]);
+    expect((screen.getByTestId("editor-undo") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("asks again for an older step once a newer one was taken back over later typing", () => {
+    const { step } = setupUndo(["零"]);
+    step(["一"], "第一步");
+    fireEvent.change(screen.getByLabelText("s1"), { target: { value: "一改" } });
+    step(["二"], "第二步");
+    // The newest step is clean.
+    expect(press(screen.getByLabelText("s1"), ctrlZ)).toBe(true);
+    expect(values()).toEqual(["一改"]);
+    // The step before it was followed by typing.
+    expect(press(screen.getByLabelText("s1"), ctrlZ)).toBe(false);
+    expect(screen.getByTestId("editor-undo").getAttribute("title")).toBe("这一步之后还有修改，撤销这一步会把之后的修改一并丢弃");
+  });
+
+  it("covers the editor's own batches: replace all and the filler cleanup", () => {
+    setupUndo(["嗯，闫学通说", "闫学通"]);
+    const query = openFind();
+    fireEvent.change(query, { target: { value: "闫学通" } });
+    fireEvent.click(screen.getByTestId("find-replace-toggle"));
+    fireEvent.change(screen.getByTestId("find-replacement"), { target: { value: "阎学通" } });
+    fireEvent.click(screen.getByTestId("find-replace-all"));
+    expect(values()).toEqual(["嗯，阎学通说", "阎学通"]);
+    fireEvent.change(screen.getByLabelText("s2"), { target: { value: "阎学通。" } });
+    expect(press(screen.getByLabelText("s2"), ctrlZ)).toBe(false);
+    expect(screen.getByTestId("editor-undo").getAttribute("title")).toBe("这一步之后还有修改，撤销这一步会把之后的修改一并丢弃");
+    confirmUndo();
+    expect(values()).toEqual(["嗯，闫学通说", "闫学通"]);
+
+    fireEvent.click(screen.getByTestId("find-mode-filler"));
+    fireEvent.click(screen.getByTestId("filler-word-嗯"));
+    fireEvent.click(screen.getByTestId("filler-review"));
+    fireEvent.click(screen.getByTestId("filler-apply"));
+    expect(values()).toEqual(["闫学通说", "闫学通"]);
+    expect(press(screen.getByLabelText("s1"), ctrlZ)).toBe(true);
+    expect(values()).toEqual(["嗯，闫学通说", "闫学通"]);
+  });
+
+  function confirmUndo(): void {
+    const undo = screen.getByTestId("editor-undo");
+    fireEvent.click(undo);
+    passTwoStepGuard();
+    fireEvent.click(undo);
+  }
+
+  it("leaves Ctrl+Shift+Z, and Ctrl+Z in the find box, alone", () => {
+    const { step } = setupUndo(["零"]);
+    step(["一"], "第一步");
+    expect(press(screen.getByLabelText("s1"), { ...ctrlZ, key: "Z", shiftKey: true })).toBe(false);
+    expect(press(openFind(), ctrlZ)).toBe(false);
+    expect(values()).toEqual(["一"]);
+  });
+
+  it("forgets every step once the draft was changed elsewhere", () => {
+    const { control, step } = setupUndo(["零"]);
+    step(["一"], "第一步");
+    act(() => control.setSync?.({ ...SAVED, save: "conflict", conflict: { currentVersion: 2 }, unsaved: true }));
+    act(() => control.setSync?.(SAVED));
+    expect((screen.getByTestId("editor-undo") as HTMLButtonElement).disabled).toBe(true);
+    expect(press(screen.getByLabelText("s1"), ctrlZ)).toBe(false);
+    expect(values()).toEqual(["一"]);
+  });
+
+  it("starts the filler picks over when sentences are added or removed", () => {
+    const { step } = setupUndo(["嗯，甲", "嗯，乙", "丙"]);
+    openFind();
+    fireEvent.click(screen.getByTestId("find-mode-filler"));
+    fireEvent.click(screen.getByTestId("filler-word-嗯"));
+    expect(screen.getByTestId("filler-word-嗯").getAttribute("aria-pressed")).toBe("true");
+    step(["嗯，甲", "丙"], "删句");
+    expect(screen.getByTestId("filler-word-嗯").getAttribute("aria-pressed")).toBe("false");
+  });
+});
+
+describe("SentenceEditor whole-sentence filler deletion", () => {
+  it("is off when it would delete every sentence, and says why", () => {
+    setup(["嗯。", "啊，嗯。"]);
+    openFind();
+    fireEvent.click(screen.getByTestId("find-mode-filler"));
+    const whole = screen.getByTestId("filler-whole") as HTMLInputElement;
+    expect(whole.disabled).toBe(true);
+    expect(screen.getByTestId("filler-whole-blocked").textContent).toBe("这些句子就是全部句子，整句删除后会一句不剩");
+    expect(whole.getAttribute("aria-describedby")).toBe(screen.getByTestId("filler-whole-blocked").id);
+  });
+
+  it("stays on while some sentence would remain", () => {
+    setup(["嗯。", "正文。"]);
+    openFind();
+    fireEvent.click(screen.getByTestId("find-mode-filler"));
+    expect((screen.getByTestId("filler-whole") as HTMLInputElement).disabled).toBe(false);
+    expect(screen.queryByTestId("filler-whole-blocked")).toBeNull();
   });
 });

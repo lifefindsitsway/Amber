@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
+import { TWO_STEP_GUARD_MS } from "../../src/shared/defaults.ts";
 import { installMockBackend, segmentId } from "./mock-backend.ts";
 import { manualRevisionId, SEGMENT_GAP_MS, SEGMENT_MS, SPEAKER_STUDENT, SPEAKER_TEACHER, SPEAKERS_CONTENT, SPEAKERS_REVISION, speakersRequests, type SpeakerSequence } from "./mock-speakers.ts";
 
@@ -122,7 +123,11 @@ test.describe("paragraph editing", () => {
     await page.keyboard.press("Control+Enter");
     await expectStarts(page, [0, 1, 3, 4, 6, 7]);
 
-    // Undo goes back one paragraph action at a time.
+    // Undo goes back one paragraph action at a time. Typing followed the newest one (the line
+    // break and its deletion), so taking it back asks first: that typing goes with it.
+    await undo(page);
+    await expect(page.getByTestId("editor-undo")).toHaveAccessibleName("撤销并丢弃之后的修改");
+    await page.waitForTimeout(TWO_STEP_GUARD_MS + 50);
     await undo(page);
     await expectStarts(page, [0, 1, 4, 6, 7]);
     await undo(page);

@@ -1,6 +1,7 @@
 import type { TFunction } from "i18next";
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FocusEvent, type ReactNode, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
+import { DRAFT_BATCH_UNDO_DEPTH } from "../../../shared/defaults.ts";
 import type { SpeakerDto } from "../../../shared/dto/speaker.ts";
 import { hasExplicitParagraphs, splitSentenceWithParagraphs } from "../../../shared/paragraph-marks.ts";
 import type { AlignResult } from "../../../shared/speaker-align.ts";
@@ -274,8 +275,8 @@ export function useEditingPlayhead(): number | undefined {
   return useSyncExternalStore(subscribe, () => player?.currentTimeMs());
 }
 
-/** A client-side id for a sentence a split creates; a commit gives every sentence a new id anyway. */
-const newSentenceId = (): string => crypto.randomUUID();
+/** A client-side id for a sentence the editor creates or loads without one; a commit gives every sentence a new id anyway. */
+export const newSentenceId = (): string => crypto.randomUUID();
 
 /**
  * Speaker editing of the transcript draft: who each sentence reads as, the speaker columns'
@@ -311,6 +312,11 @@ export function useSpeakerEditing(args: {
   const changeAt = useRef(new Map<string, number>());
   /** The draft before the last application of speakers: getting it back by undo ends that application's filters. */
   const appliedFrom = useRef<readonly DraftSegment[] | undefined>(undefined);
+  /**
+   * Keys a merge added to `changedKeys`, with the draft before that merge: getting that draft back
+   * by undo takes the key out again, so the sentence kept counts as it did before.
+   */
+  const mergeMarks = useRef<ReadonlyArray<{ before: readonly DraftSegment[]; key: string }>>([]);
   /** Where focus goes once the draft this change produced is on screen: a hidden row would drop it. */
   const pendingFocus = useRef<{ next: readonly DraftSegment[]; target: { lead: number } | { sentence: string } } | undefined>(undefined);
   /** A speaker created from a column, to be named once the draft that assigns it is on screen and the focus is back. */
@@ -322,8 +328,8 @@ export function useSpeakerEditing(args: {
   const resolved = useMemo(() => effectiveSpeakers(segments, baseSpeakers), [segments, baseSpeakers]);
   const visible = useMemo(() => filterVisible(segments, resolved, filter, changedKeys), [segments, resolved, filter, changedKeys]);
 
-  const latest = useRef({ segments, resolved, visible, selection, active, create });
-  latest.current = { segments, resolved, visible, selection, active, create };
+  const latest = useRef({ segments, resolved, visible, selection, active, create, changedKeys });
+  latest.current = { segments, resolved, visible, selection, active, create, changedKeys };
 
   // Undoing the application of speakers puts the earlier draft back as the very same array.
   useEffect(() => {
@@ -333,6 +339,15 @@ export function useSpeakerEditing(args: {
       setChangedKeys(NO_KEYS);
       setSummary(undefined);
       setFilterState((now) => (now.kind === "changed" || now.kind === "review" ? FILTER_ALL : now));
+    }
+    const undone = mergeMarks.current.filter((mark) => mark.before === segments);
+    if (undone.length > 0) {
+      mergeMarks.current = mergeMarks.current.filter((mark) => mark.before !== segments);
+      setChangedKeys((keys) => {
+        const next = new Set(keys);
+        for (const mark of undone) next.delete(mark.key);
+        return next;
+      });
     }
   }, [segments]);
 
@@ -626,6 +641,7 @@ export function useSpeakerEditing(args: {
       if (alignment.sentences.length !== all.length) return false;
       const applied = applyAlignment(all, speakersOf, alignment.sentences);
       appliedFrom.current = all;
+      mergeMarks.current = [];
       changeAt.current = applied.changeAt;
       setChangedKeys(applied.changedKeys);
       setSelection(NO_SELECTION);
@@ -637,6 +653,19 @@ export function useSpeakerEditing(args: {
     },
     [handleRef, t],
   );
+
+  /**
+   * Notes that the sentence `rightKey` is being joined into `leftKey` (which stays) in a step from
+   * `before`: when the joined-away sentence was one the application of speakers changed, the one
+   * kept counts as changed. The set only grows, so the joined-away key does no harm; the undo
+   * that brings `before` back takes the added key out again.
+   */
+  const noteMerge = useCallback((before: readonly DraftSegment[], leftKey: string, rightKey: string): void => {
+    const keys = latest.current.changedKeys;
+    if (!keys.has(rightKey) || keys.has(leftKey)) return;
+    mergeMarks.current = [...mergeMarks.current, { before, key: leftKey }].slice(-DRAFT_BATCH_UNDO_DEPTH);
+    setChangedKeys(new Set([...keys, leftKey]));
+  }, []);
 
   /** Choosing another set of sentences to show drops the selection: it could name sentences now out of sight. */
   const setFilter = useCallback((next: SpeakerFilter) => {
@@ -659,6 +688,7 @@ export function useSpeakerEditing(args: {
     wrapper,
     onFocus,
     merge,
+    noteMerge,
     applyAligned,
     summary,
     dismissSummary,

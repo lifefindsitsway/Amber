@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { TFunction } from "i18next";
 import { GitCompare } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -8,7 +8,7 @@ import { queryKeys } from "../../api/queries.ts";
 import { transcriptRevisionDtoSchema, type TranscriptRevisionDto } from "../../../shared/dto/content.ts";
 import { transcriptDraftDtoSchema, type TranscriptSegmentDto } from "../../../shared/dto/transcript.ts";
 import { hasExplicitParagraphs, inheritedParagraphStarts } from "../../../shared/paragraph-marks.ts";
-import type { ReadingChapter } from "../../../shared/reading.ts";
+import { isMarked, type ReadingChapter } from "../../../shared/reading.ts";
 import type { SpeakerReviewResolution } from "../../../shared/speakers.ts";
 import { ApiError } from "../../api/client.ts";
 import { publishSpeakersChanged } from "../../api/content-events.ts";
@@ -28,7 +28,8 @@ import { draftKey, type BaseSpeakers, type DraftSegment, type SpeakerFilter } fr
 import { FilterBar, SpeakerFilterMenu, SpeakerPanel, type SpeakerUndoGuard } from "./speaker-toolbar.tsx";
 import { MissingSpeakerNotice } from "./speakers/missing-speaker-notice.tsx";
 import { SplitControl } from "./split-sentence.tsx";
-import { SpeakerEditingProvider, useSpeakerEditing } from "./use-speaker-editing.tsx";
+import { EmptyLineActions, EmptyLinesNotice, MergeSentenceControl, SentenceMergeProvider, useSentenceMerge } from "./sentence-merge-controls.tsx";
+import { newSentenceId, SpeakerEditingProvider, useSpeakerEditing } from "./use-speaker-editing.tsx";
 import { useSpeakers, speakerLabel } from "./speakers/speaker-data.ts";
 import { draftChangedVersion, useDraftSync } from "./use-draft-sync.ts";
 import { isChineseLanguage, SentenceEditor, type SentenceEditorHandle } from "./sentence-editor.tsx";
@@ -78,36 +79,59 @@ export function withInheritedParagraphs(draft: readonly DraftSegment[], base: re
   return draft.map((segment, index) => ({ ...segment, paragraphStart: marks[index] === true }));
 }
 
-interface LoadedDraft {
+/**
+ * Whether text a draft joins is joined as in a revision with paragraph marks: exactly when the
+ * draft's own base is marked and not loosely joined. That is what the committed revision will
+ * be, whatever paragraphs the draft itself has (explicit paragraphs over an unmarked base
+ * commit as a loosely joined revision).
+ */
+export function draftJoinMarked(base: readonly TranscriptSegmentDto[]): boolean {
+  return base.some(isMarked);
+}
+
+/**
+ * Gives every sentence without an id one, so each has a handle that survives structural edits.
+ * Only in memory and before the editor starts: it is not an edit, so nothing is saved or undoable.
+ */
+export function withSentenceIds(segments: readonly DraftSegment[]): DraftSegment[] {
+  return segments.map((segment) => (segment.id === undefined ? { ...segment, id: newSentenceId() } : segment));
+}
+
+export interface LoadedDraft {
   baseRevisionId: string;
   version: number | null;
+  /** Every sentence carries an id. */
   segments: DraftSegment[];
   /** For a saved draft with sentences that do not state their speaker: who their sources have. */
   baseSpeakers: BaseSpeakers | undefined;
+  /** How joined text reads (`draftJoinMarked` of the draft's own base). */
+  joinMarked: boolean;
 }
 
 /** The Content's transcript draft as the editor starts from it: the saved one, else a new one from the base. */
-async function loadDraft(client: ReturnType<typeof useApi>, queryClient: QueryClient, contentId: string, baseId: string): Promise<LoadedDraft> {
+export async function loadDraft(client: ReturnType<typeof useApi>, queryClient: QueryClient, contentId: string, baseId: string): Promise<LoadedDraft> {
+  // A revision never changes, so the reading view's copy of it serves when it has one.
+  const segmentsOf = (revisionId: string): Promise<TranscriptSegmentDto[]> =>
+    queryClient.fetchQuery({ queryKey: contentKeys.segments(revisionId), queryFn: () => fetchAllSegments(client, revisionId), staleTime: Infinity });
+  let draft: z.infer<typeof transcriptDraftDtoSchema>;
   try {
-    const draft = await client.get(`/api/contents/${encodeURIComponent(contentId)}/transcript/draft`, transcriptDraftDtoSchema);
-    // The draft's own base says what its sentences inherit. A revision never changes, so the
-    // reading view's copy of it serves when it has one.
-    const unstated = draft.segments.some((segment) => segment.speakerId === undefined);
-    const base =
-      unstated || !hasExplicitParagraphs(draft.segments)
-        ? await queryClient.fetchQuery({ queryKey: contentKeys.segments(draft.baseRevisionId), queryFn: () => fetchAllSegments(client, draft.baseRevisionId), staleTime: Infinity })
-        : undefined;
-    // A draft saved before drafts stated speakers keeps its sentences as they are (the commit
-    // reads the speaker of the first source); the editor needs those speakers only to show them.
-    const baseSpeakers = unstated && base !== undefined ? new Map(base.map((segment) => [segment.id, segment.speakerId] as const)) : undefined;
-    const segments = base === undefined ? draft.segments : [...withInheritedParagraphs(draft.segments, base)];
-    return { baseRevisionId: draft.baseRevisionId, version: draft.version, segments, baseSpeakers };
+    draft = await client.get(`/api/contents/${encodeURIComponent(contentId)}/transcript/draft`, transcriptDraftDtoSchema);
   } catch (error) {
     if (error instanceof ApiError && error.status === 404) {
-      return { baseRevisionId: baseId, version: null, segments: draftFromSegments(await fetchAllSegments(client, baseId)), baseSpeakers: undefined };
+      const base = await segmentsOf(baseId);
+      return { baseRevisionId: baseId, version: null, segments: draftFromSegments(base), baseSpeakers: undefined, joinMarked: draftJoinMarked(base) };
     }
     throw error;
   }
+  // The draft's own base, which may not be the revision the editor was opened from, says what
+  // its sentences inherit and how their text joins.
+  const base = await segmentsOf(draft.baseRevisionId);
+  // A draft saved before drafts stated speakers keeps its sentences as they are (the commit
+  // reads the speaker of the first source); the editor needs those speakers only to show them.
+  const unstated = draft.segments.some((segment) => segment.speakerId === undefined);
+  const baseSpeakers = unstated ? new Map(base.map((segment) => [segment.id, segment.speakerId] as const)) : undefined;
+  const segments = withSentenceIds(withInheritedParagraphs(draft.segments, base));
+  return { baseRevisionId: draft.baseRevisionId, version: draft.version, segments, baseSpeakers, joinMarked: draftJoinMarked(base) };
 }
 
 const NO_SEGMENTS: readonly DraftSegment[] = [];
@@ -157,6 +181,7 @@ export function DraftEditor(props: {
   const [segments, setSegments] = useState<readonly DraftSegment[] | undefined>(undefined);
   const [baseRevisionId, setBaseRevisionId] = useState(props.base.id);
   const [baseSpeakers, setBaseSpeakers] = useState<BaseSpeakers | undefined>(undefined);
+  const [joinMarked, setJoinMarked] = useState(false);
   const [conflict, setConflict] = useState<string | undefined>(undefined);
   const [applyOpen, setApplyOpen] = useState(props.applySpeakersFrom !== undefined);
   const [reviewOpen, setReviewOpen] = useState(false);
@@ -193,6 +218,7 @@ export function DraftEditor(props: {
       setSegments(initial.data.segments);
       setBaseRevisionId(initial.data.baseRevisionId);
       setBaseSpeakers(initial.data.baseSpeakers);
+      setJoinMarked(initial.data.joinMarked);
       sync.init(initial.data.segments, initial.data.version);
       const target = props.initialTarget;
       const index = target === undefined ? undefined : locateDraftTarget(initial.data.segments, target);
@@ -341,16 +367,43 @@ export function DraftEditor(props: {
   const chaptersAwaited = useRef(false);
   if (!chapterQuery.isPending) chaptersAwaited.current = true;
 
+  // The moments the editor takes no batch edit: a commit or discard under way, a conflict.
+  const locked = commit.isPending || discard.isPending || (state.phase !== "editing" && state.phase !== "saving");
   const paragraphs = useParagraphEditing({
     segments: segments ?? NO_SEGMENTS,
     resolved,
     chapters,
     visible,
-    // The moments the editor takes no batch edit: a commit or discard under way, a conflict.
-    locked: commit.isPending || discard.isPending || (state.phase !== "editing" && state.phase !== "saving"),
+    locked,
     speakerPickers: showColumn,
     handleRef,
   });
+  const { refetch: refetchChapters } = chapterQuery;
+  const retryChapters = useCallback(() => void refetchChapters(), [refetchChapters]);
+  const { noteMerge, clearSelection } = speakerEditing;
+  const sentenceMerge = useSentenceMerge({
+    segments: segments ?? NO_SEGMENTS,
+    resolved,
+    // Chapters that were never read successfully cannot rule out a chapter start between two sentences.
+    chapterStarts: chapterQuery.data === undefined ? undefined : paragraphs.chapterStarts,
+    visible,
+    locked,
+    joinMarked,
+    handleRef,
+    announce: paragraphs.announce,
+    onMerge: noteMerge,
+    onStructureChange: clearSelection,
+    onRetryChapters: retryChapters,
+  });
+  const { onKeyDown: paragraphKeys } = paragraphs;
+  const { onKeyDown: mergeKeys } = sentenceMerge;
+  const onEditorKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLDivElement>) => {
+      paragraphKeys(event);
+      mergeKeys(event);
+    },
+    [paragraphKeys, mergeKeys],
+  );
 
   /** 「载入最新」: the draft as another window left it, or the base again when it is gone. */
   const loadLatest = async (): Promise<void> => {
@@ -358,6 +411,7 @@ export function DraftEditor(props: {
     setSegments(latest.segments);
     setBaseRevisionId(latest.baseRevisionId);
     setBaseSpeakers(latest.baseSpeakers);
+    setJoinMarked(latest.joinMarked);
     sync.reset(latest.segments, latest.version);
   };
 
@@ -373,11 +427,13 @@ export function DraftEditor(props: {
     (item: DraftSegment, index: number) => (
       <>
         <ParagraphControl index={index} />
+        <MergeSentenceControl index={index} />
         <SplitControl index={index} segment={item} />
       </>
     ),
     [],
   );
+  const renderEmptyActions = useCallback((_item: DraftSegment, index: number) => <EmptyLineActions index={index} />, []);
 
   if (initial.isError) {
     return initial.error instanceof ApiError ? <ErrorView error={initial.error.error} /> : null;
@@ -394,145 +450,150 @@ export function DraftEditor(props: {
   return (
     <SpeakerEditingProvider value={speakerEditing.contextValue}>
       <ParagraphEditingProvider value={paragraphs.contextValue}>
-        <div className="contents" ref={speakerEditing.wrapper} onFocus={speakerEditing.onFocus} onKeyDown={paragraphs.onKeyDown}>
-          <SentenceEditor
-            testId="draft-editor"
-            items={segments}
-            onItemsChange={onItemsChange}
-            keyOf={draftKey}
-            renderHeader={segmentTime}
-            textLabel={segmentTime}
-            layout="compact"
-            fillers={isChineseLanguage(props.base.language)}
-            deleteWholeSentences
-            sync={state}
-            onRetry={() => sync.retry()}
-            onLoadLatest={() => void loadLatest()}
-            onKeepMine={() => sync.overwrite()}
-            onDiscard={() => discard.mutate()}
-            onExit={() => exit()}
-            onCommit={() => (pendingReviews.length > 0 ? setReviewOpen(true) : startCommit(undefined))}
-            busy={busy}
-            handleRef={handleRef}
-            {...(initialScroll === undefined ? {} : { initialScroll })}
-            rowActions={rowActions}
-            paragraphStarts={paragraphs.starts}
-            onInitialScrollDone={onInitialScrollDone}
-            {...(showColumn ? { renderLead } : {})}
-            {...(visible === undefined ? {} : { visible })}
-            toolbarExtra={
-              <>
-                {speakers.length > 0 || filter.kind !== "all" ? (
-                  <SpeakerFilterMenu
+        <SentenceMergeProvider value={sentenceMerge.contextValue}>
+          <div className="contents" ref={speakerEditing.wrapper} onFocus={speakerEditing.onFocus} onKeyDown={onEditorKeyDown}>
+            <SentenceEditor
+              testId="draft-editor"
+              items={segments}
+              onItemsChange={onItemsChange}
+              keyOf={draftKey}
+              renderHeader={segmentTime}
+              textLabel={segmentTime}
+              layout="compact"
+              fillers={isChineseLanguage(props.base.language)}
+              deleteWholeSentences
+              sync={state}
+              onRetry={() => sync.retry()}
+              onLoadLatest={() => void loadLatest()}
+              onKeepMine={() => sync.overwrite()}
+              onDiscard={() => discard.mutate()}
+              onExit={() => exit()}
+              onCommit={() => (pendingReviews.length > 0 ? setReviewOpen(true) : startCommit(undefined))}
+              busy={busy}
+              handleRef={handleRef}
+              {...(initialScroll === undefined ? {} : { initialScroll })}
+              rowActions={rowActions}
+              emptyPlaceholder={t("paragraphEditor.sentence.emptyPlaceholder")}
+              renderEmptyActions={renderEmptyActions}
+              paragraphStarts={paragraphs.starts}
+              onInitialScrollDone={onInitialScrollDone}
+              {...(showColumn ? { renderLead } : {})}
+              {...(visible === undefined ? {} : { visible })}
+              toolbarExtra={
+                <>
+                  {speakers.length > 0 || filter.kind !== "all" ? (
+                    <SpeakerFilterMenu
+                      segments={segments}
+                      resolved={resolved}
+                      changedKeys={speakerEditing.changedKeys}
+                      speakers={speakers}
+                      filter={filter}
+                      filterName={filterName}
+                      shown={shown}
+                      onFilter={setFilter}
+                      hasChanged={speakerEditing.changedKeys.size > 0}
+                    />
+                  ) : null}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-pressed={comparing}
+                    onClick={() => (comparing ? closeComparison() : setComparing(true))}
+                    data-testid="comparison-toggle"
+                  >
+                    <GitCompare size={14} aria-hidden="true" />
+                    {t(comparing ? "speakerCompare.panel.close" : "speakerCompare.panel.open")}
+                  </Button>
+                  <SpeakerPanel
+                    contentId={contentId}
                     segments={segments}
                     resolved={resolved}
-                    changedKeys={speakerEditing.changedKeys}
-                    speakers={speakers}
-                    filter={filter}
-                    filterName={filterName}
-                    shown={shown}
-                    onFilter={setFilter}
-                    hasChanged={speakerEditing.changedKeys.size > 0}
+                    current={speakerEditing.drafted}
+                    others={speakerEditing.rest}
+                    disabled={busy || state.phase !== "editing" && state.phase !== "saving"}
+                    columnShown={showColumn}
+                    onStartLabeling={() => setLabeling(true)}
+                    onMerge={speakerEditing.merge}
+                    onApply={() => setApplyOpen(true)}
+                    undoGuard={undoGuard}
+                    openSignal={panelSignal}
                   />
-                ) : null}
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  aria-pressed={comparing}
-                  onClick={() => (comparing ? closeComparison() : setComparing(true))}
-                  data-testid="comparison-toggle"
-                >
-                  <GitCompare size={14} aria-hidden="true" />
-                  {t(comparing ? "speakerCompare.panel.close" : "speakerCompare.panel.open")}
-                </Button>
-                <SpeakerPanel
-                  contentId={contentId}
-                  segments={segments}
-                  resolved={resolved}
-                  current={speakerEditing.drafted}
-                  others={speakerEditing.rest}
-                  disabled={busy || state.phase !== "editing" && state.phase !== "saving"}
-                  columnShown={showColumn}
-                  onStartLabeling={() => setLabeling(true)}
-                  onMerge={speakerEditing.merge}
-                  onApply={() => setApplyOpen(true)}
-                  undoGuard={undoGuard}
-                  openSignal={panelSignal}
-                />
-              </>
-            }
-            commitNote={
-              <>
-                <KeepSpeakersConfirmed state={keepReview} disabled={busy} />
-                {pendingReviews.length === 0 ? null : (
-                  <button
-                    type="button"
-                    className={`rounded px-1.5 py-0.5 text-xs text-link hover:bg-sunken ${FOCUS_RING}`}
-                    onClick={() => setFilter({ kind: "review" })}
-                    data-testid="draft-review-count"
-                  >
-                    {t("speakerEditor.commit.pending", { count: pendingReviews.length })}
-                  </button>
-                )}
-              </>
-            }
+                </>
+              }
+              commitNote={
+                <>
+                  <KeepSpeakersConfirmed state={keepReview} disabled={busy} />
+                  {pendingReviews.length === 0 ? null : (
+                    <button
+                      type="button"
+                      className={`rounded px-1.5 py-0.5 text-xs text-link hover:bg-sunken ${FOCUS_RING}`}
+                      onClick={() => setFilter({ kind: "review" })}
+                      data-testid="draft-review-count"
+                    >
+                      {t("speakerEditor.commit.pending", { count: pendingReviews.length })}
+                    </button>
+                  )}
+                </>
+              }
+              statusExtra={<EmptyLinesNotice />}
             notices={
-              <>
-                {comparing ? (
-                  <div className="max-h-[45vh] overflow-y-auto border-b border-line px-4 py-3" data-testid="comparison-panel">
-                    <ComparisonView
-                      contentId={contentId}
-                      {...(page.content.durationMs === undefined ? {} : { durationMs: page.content.durationMs })}
-                      sentences={compared}
-                      baseRevisionId={baseRevisionId}
-                      revisions={revisions.data?.revisions ?? []}
-                      speakers={speakers}
-                      {...(range.mode === "unsupported" ? {} : { playRange: range.playRange })}
-                      rangePlayable={range.mode === "play"}
-                      onLocate={locateRow}
-                      onFilterChange={onComparisonFilter}
-                      activeCategory={filter.kind === "keys" ? filter.category : null}
-                    />
-                  </div>
-                ) : null}
-                {speakerEditing.summary === undefined ? null : (
-                  <div className="flex flex-wrap items-center gap-2 border-b border-line bg-ok-soft px-4 py-1.5 text-xs" role="status" data-testid="apply-result">
-                    <span className="font-medium tabular-nums">
-                      {t("speakerEditor.apply.summary", speakerEditing.summary)}
-                    </span>
-                    <button type="button" className={`ml-auto rounded px-1.5 py-0.5 hover:bg-sunken ${FOCUS_RING}`} onClick={speakerEditing.dismissSummary}>
-                      {t("speakerEditor.apply.dismiss")}
-                    </button>
-                  </div>
-                )}
-                <MissingSpeakerNotice count={speakerEditing.missingCount} onUnassign={() => void speakerEditing.unassignMissing()} disabled={busy} />
-                <FilterBar filter={filter} label={filterName} shown={shown} total={segments.length} onClear={() => setFilter({ kind: "all" })} />
-                {speakerEditing.selectedCount === 0 ? null : (
-                  <div className="flex flex-wrap items-center gap-2 border-b border-line bg-sunken/50 px-4 py-1.5 text-xs" role="status" data-testid="speaker-selection-bar">
-                    <span className="tabular-nums">{t("speakerEditor.selection.count", { count: speakerEditing.selectedCount })}</span>
-                    <span className="text-note text-muted">{t("speakerEditor.selection.hint")}</span>
-                    <button type="button" className={`ml-auto rounded px-1.5 py-0.5 text-link hover:bg-sunken ${FOCUS_RING}`} onClick={speakerEditing.clearSelection} data-testid="speaker-selection-clear">
-                      {t("speakerEditor.selection.clear")}
-                    </button>
-                  </div>
-                )}
-                {speakerEditing.createError instanceof ApiError ? (
-                  <div className="px-4 pt-2">
-                    <ErrorView error={speakerEditing.createError.error} />
-                  </div>
-                ) : null}
-                {failure instanceof ApiError ? (
-                  <div className="px-4 pt-2">
-                    <ErrorView error={failure.error} />
-                  </div>
-                ) : null}
-                <p className="sr-only" role="status" data-testid="paragraph-status">
-                  {paragraphs.status}
-                </p>
-              </>
-            }
-          />
-        </div>
+                <>
+                  {comparing ? (
+                    <div className="max-h-[45vh] overflow-y-auto border-b border-line px-4 py-3" data-testid="comparison-panel">
+                      <ComparisonView
+                        contentId={contentId}
+                        {...(page.content.durationMs === undefined ? {} : { durationMs: page.content.durationMs })}
+                        sentences={compared}
+                        baseRevisionId={baseRevisionId}
+                        revisions={revisions.data?.revisions ?? []}
+                        speakers={speakers}
+                        {...(range.mode === "unsupported" ? {} : { playRange: range.playRange })}
+                        rangePlayable={range.mode === "play"}
+                        onLocate={locateRow}
+                        onFilterChange={onComparisonFilter}
+                        activeCategory={filter.kind === "keys" ? filter.category : null}
+                      />
+                    </div>
+                  ) : null}
+                  {speakerEditing.summary === undefined ? null : (
+                    <div className="flex flex-wrap items-center gap-2 border-b border-line bg-ok-soft px-4 py-1.5 text-xs" role="status" data-testid="apply-result">
+                      <span className="font-medium tabular-nums">
+                        {t("speakerEditor.apply.summary", speakerEditing.summary)}
+                      </span>
+                      <button type="button" className={`ml-auto rounded px-1.5 py-0.5 hover:bg-sunken ${FOCUS_RING}`} onClick={speakerEditing.dismissSummary}>
+                        {t("speakerEditor.apply.dismiss")}
+                      </button>
+                    </div>
+                  )}
+                  <MissingSpeakerNotice count={speakerEditing.missingCount} onUnassign={() => void speakerEditing.unassignMissing()} disabled={busy} />
+                  <FilterBar filter={filter} label={filterName} shown={shown} total={segments.length} onClear={() => setFilter({ kind: "all" })} />
+                    {speakerEditing.selectedCount === 0 ? null : (
+                    <div className="flex flex-wrap items-center gap-2 border-b border-line bg-sunken/50 px-4 py-1.5 text-xs" role="status" data-testid="speaker-selection-bar">
+                      <span className="tabular-nums">{t("speakerEditor.selection.count", { count: speakerEditing.selectedCount })}</span>
+                      <span className="text-note text-muted">{t("speakerEditor.selection.hint")}</span>
+                      <button type="button" className={`ml-auto rounded px-1.5 py-0.5 text-link hover:bg-sunken ${FOCUS_RING}`} onClick={speakerEditing.clearSelection} data-testid="speaker-selection-clear">
+                        {t("speakerEditor.selection.clear")}
+                      </button>
+                    </div>
+                  )}
+                  {speakerEditing.createError instanceof ApiError ? (
+                    <div className="px-4 pt-2">
+                      <ErrorView error={speakerEditing.createError.error} />
+                    </div>
+                  ) : null}
+                  {failure instanceof ApiError ? (
+                    <div className="px-4 pt-2">
+                      <ErrorView error={failure.error} />
+                    </div>
+                  ) : null}
+                  <p className="sr-only" role="status" data-testid="paragraph-status">
+                    {paragraphs.status}
+                  </p>
+                </>
+              }
+            />
+          </div>
+        </SentenceMergeProvider>
       </ParagraphEditingProvider>
       <ApplySpeakersDialog
         open={applyOpen}

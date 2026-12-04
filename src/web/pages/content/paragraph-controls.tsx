@@ -165,7 +165,7 @@ export function useParagraphEditing(args: {
 
   // Repeating the same words is still news: the count alternates an invisible mark so the text changes.
   const status = announcement.text === "" ? "" : `${announcement.text}${announcement.count % 2 === 0 ? "" : "\u200b"}`;
-  return { starts, contextValue, onKeyDown, status };
+  return { starts, chapterStarts, contextValue, onKeyDown, status, announce };
 }
 
 /**

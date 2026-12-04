@@ -4,7 +4,10 @@ import { describe, expect, it, vi } from "vitest";
 import { useContentEvents } from "../../../../src/web/api/context.tsx";
 import type { ContentEvent } from "../../../../src/web/api/content-events.ts";
 import { ContentPageProvider } from "../../../../src/web/pages/content/content-context.tsx";
-import { DraftEditor, draftFromSegments, withInheritedParagraphs } from "../../../../src/web/pages/content/draft-editor.tsx";
+import { ApiClient } from "../../../../src/web/api/client.ts";
+import { createQueryClient } from "../../../../src/web/api/context.tsx";
+import { contentKeys } from "../../../../src/web/pages/content/content-data.ts";
+import { DraftEditor, draftFromSegments, loadDraft, withInheritedParagraphs } from "../../../../src/web/pages/content/draft-editor.tsx";
 import { contentDetail, revision, segment, SEGMENTS } from "../../../fixtures/web/content-data.ts";
 import { mockApi, renderApp, type RecordedCall } from "../../../fixtures/web/render.tsx";
 import { recognition, segmentRoute, type Row } from "../../../fixtures/web/speaker-compare.ts";
@@ -657,5 +660,97 @@ describe("DraftEditor cross-recognition comparison", () => {
     // Giving the listed sentence to the speaker the other recognition heard leaves nothing to list.
     fireEvent.keyDown(screen.getAllByTestId("speaker-lead")[0] as HTMLElement, { key: "1" });
     await waitFor(() => expect(screen.getByTestId("speaker-filter-bar").textContent).toBe("没有「归属不同」的句子显示全部"));
+  });
+});
+
+describe("loadDraft: how joined text reads, and sentence ids", () => {
+  const marked = [segment("a", 0, 0, 1_000, "甲", { paragraphStart: true }), segment("b", 1, 1_000, 2_000, "乙", { paragraphStart: false })];
+  const loose = marked.map((item) => ({ ...item, looseJoin: true as const }));
+  const segmentsRoute = (id: string, items: readonly object[]) => ({ [`GET /api/transcript/revisions/${id}/segments`]: { body: { revision: revision(id), items } } });
+  /** A saved draft over `baseRevisionId`, with explicit paragraphs: its own marks never decide how it joins. */
+  const explicitDraft = (baseRevisionId: string) => ({
+    id: "d1",
+    contentId: "c1",
+    baseRevisionId,
+    version: 2,
+    segments: draftFromSegments(SEGMENTS).map((item, index) => ({ ...item, paragraphStart: index !== 1 })),
+    updatedAt: 1,
+  });
+  const load = (routes: Parameters<typeof mockApi>[0], queryClient = createQueryClient()) => {
+    const { calls } = mockApi(routes);
+    return { calls, loaded: loadDraft(new ApiClient({ baseUrl: "" }, "local"), queryClient, "c1", "r1") };
+  };
+
+  it("joins as marked over a proofread base", async () => {
+    const { loaded } = load({ "GET /api/contents/c1/transcript/draft": { body: explicitDraft("r1") }, ...segmentsRoute("r1", marked) });
+    expect((await loaded).joinMarked).toBe(true);
+  });
+
+  it("joins loosely when the draft was paragraphed by hand over an unproofread base, though the draft has marks", async () => {
+    const { loaded } = load({ "GET /api/contents/c1/transcript/draft": { body: explicitDraft("r1") }, ...segmentsRoute("r1", SEGMENTS) });
+    const draft = await loaded;
+    expect(draft.segments.every((item) => item.paragraphStart !== undefined)).toBe(true);
+    expect(draft.joinMarked).toBe(false);
+  });
+
+  it("joins loosely over a base committed as a loosely joined revision", async () => {
+    const { loaded } = load({ "GET /api/contents/c1/transcript/draft": { body: explicitDraft("r1") }, ...segmentsRoute("r1", loose) });
+    expect((await loaded).joinMarked).toBe(false);
+  });
+
+  it("decides by the old draft's own base, not the revision the editor was opened from", async () => {
+    const onMarked = load({ "GET /api/contents/c1/transcript/draft": { body: explicitDraft("r0") }, ...segmentsRoute("r0", marked), ...segmentsRoute("r1", SEGMENTS) });
+    expect((await onMarked.loaded).joinMarked).toBe(true);
+    expect(onMarked.calls.map((call) => call.path)).not.toContain("/api/transcript/revisions/r1/segments");
+    const onLoose = load({ "GET /api/contents/c1/transcript/draft": { body: explicitDraft("r0") }, ...segmentsRoute("r0", loose), ...segmentsRoute("r1", marked) });
+    expect((await onLoose.loaded).joinMarked).toBe(false);
+  });
+
+  it("decides a new draft by the base it starts from", async () => {
+    expect((await load({ "GET /api/contents/c1/transcript/draft": NOT_FOUND, ...segmentsRoute("r1", marked) }).loaded).joinMarked).toBe(true);
+    expect((await load({ "GET /api/contents/c1/transcript/draft": NOT_FOUND, ...segmentsRoute("r1", SEGMENTS) }).loaded).joinMarked).toBe(false);
+  });
+
+  it("reads the base from the reading view's cache when it is there", async () => {
+    const queryClient = createQueryClient();
+    queryClient.setQueryData(contentKeys.segments("r1"), marked);
+    const { calls, loaded } = load({ "GET /api/contents/c1/transcript/draft": { body: explicitDraft("r1") } }, queryClient);
+    expect((await loaded).joinMarked).toBe(true);
+    expect(calls.map((call) => call.path)).toEqual(["/api/contents/c1/transcript/draft"]);
+  });
+
+  it("gives sentences without an id one, keeping the ids there are", async () => {
+    const segments = draftFromSegments(SEGMENTS).map((item, index) => {
+      if (index === 0) return item;
+      const { id: _id, ...rest } = item;
+      void _id;
+      return rest;
+    });
+    const { loaded } = load({ "GET /api/contents/c1/transcript/draft": { body: savedDraft(3, segments) }, ...BASE });
+    const ids = (await loaded).segments.map((item) => item.id);
+    expect(ids[0]).toBe("s1");
+    expect(ids.every((id) => typeof id === "string" && id !== "")).toBe(true);
+    expect(new Set(ids).size).toBe(3);
+  });
+
+  it("does not count the ids given on loading as an edit: nothing is saved and nothing can be undone", async () => {
+    const segments = draftFromSegments(SEGMENTS).map(({ id: _id, ...rest }) => {
+      void _id;
+      return rest;
+    });
+    const { calls } = mockApi({ ...BASE, "GET /api/contents/c1/transcript/draft": { body: savedDraft(3, segments) }, "PUT /api/contents/c1/transcript/draft": echo(4) });
+    renderEditor();
+    const first = await screen.findByDisplayValue("今天讲检索。");
+    // Longer than the autosave delay.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 1_200)));
+    expect(puts(calls)).toHaveLength(0);
+    expect(screen.getByTestId("draft-save-status").textContent).toBe("自动保存");
+    expect((screen.getByTestId("editor-undo") as HTMLButtonElement).disabled).toBe(true);
+    // The first real edit saves the sentences with the ids they were given.
+    fireEvent.change(first, { target: { value: "改了" } });
+    await waitFor(() => expect(puts(calls)).toHaveLength(1), { timeout: 3000 });
+    const saved = (calls.find((call) => call.method === "PUT")?.body as { segments: Array<{ id?: string; text: string }> }).segments;
+    expect(saved.map((item) => item.text)).toEqual(["改了", "先看向量库。", "再看重排序。"]);
+    expect(saved.every((item) => typeof item.id === "string")).toBe(true);
   });
 });

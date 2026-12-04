@@ -16,13 +16,16 @@ export const editor = {
   toolbar: {
     find: "查找",
     undo: "撤销",
-    undoHint: "撤销上一次批量修改（全部替换、删除所选、语气词清理）",
+    undoHint: "撤销上一次批量修改（如全部替换、语气词清理、拆句、并句、删除空行）",
     undoLabeled: "撤销：{{label}}",
     discard: "放弃草稿",
     discardConfirm: "确认放弃草稿",
     discardHint: "草稿里尚未完成的修改会被丢弃，无法恢复。",
     exit: "退出",
     done: "完成",
+    /** The undo control once edits followed the step it takes back: confirming drops them too. */
+    undoDiscard: "撤销并丢弃之后的修改",
+    undoDiscardHint: "这一步之后还有修改，撤销这一步会把之后的修改一并丢弃",
   },
   exitConfirm: {
     title: "退出编辑",
@@ -65,6 +68,8 @@ export const editor = {
     review: "预览",
     apply: "应用",
     cancel: "取消",
+    /** Why whole-sentence deletion is off: it would leave no sentence. */
+    wholeAll: "这些句子就是全部句子，整句删除后会一句不剩",
   },
   row: {
     range: "{{start}} – {{end}} · 第 {{ordinal}} 句",
