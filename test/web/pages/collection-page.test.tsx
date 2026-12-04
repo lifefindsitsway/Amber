@@ -302,7 +302,7 @@ describe("CollectionPage", () => {
     expect(column?.className).toContain("max-w-7xl");
     expect(column?.className).not.toContain("max-w-4xl");
     expect(screen.getAllByRole("columnheader").map((header) => header.textContent)).toEqual(["序号", "封面", "标题", "来源", "时长", "状态", "更新时间", "操作"]);
-    expect(within(screen.getAllByTestId("collection-item")[0] as HTMLElement).getAllByRole("cell")[3]?.textContent).toBe("B 站");
+    expect(within(screen.getAllByTestId("collection-item")[0] as HTMLElement).getAllByRole("cell")[3]?.textContent).toBe("Bilibili");
   });
 
   it("offers 「立即归纳」 only before there is a summary, then 「重新归纳」 and 「删除归纳」, both disabled while summarising", async () => {

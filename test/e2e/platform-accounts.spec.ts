@@ -46,10 +46,10 @@ test("on the server's own machine, 登录 opens the official page, waits, and th
   await expect(row(page, "bilibili").getByRole("button", { name: "扫码登录" })).toHaveCount(0);
   await login.click();
   const dialog = loginDialog(page);
-  await expect(dialog.getByRole("heading", { name: "在 B 站官网登录" })).toBeVisible();
+  await expect(dialog.getByRole("heading", { name: "在 Bilibili 官网登录" })).toBeVisible();
   await expect(page.getByTestId("official-login-site")).toContainText("passport.bilibili.com");
   await expect(dialog.getByRole("status")).toHaveText("正在等待登录…");
-  await expect(dialog.getByRole("status")).toHaveText("正在向 B 站确认登录…");
+  await expect(dialog.getByRole("status")).toHaveText("正在向 Bilibili 确认登录…");
   await expect(dialog).toBeHidden({ timeout: 15_000 });
   await expect(page.getByTestId("account-bilibili")).toHaveText("登录有效");
   expect(mock.requests.filter((request) => request.startsWith("DELETE"))).toEqual([]);

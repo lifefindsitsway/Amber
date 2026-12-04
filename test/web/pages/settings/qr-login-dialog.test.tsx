@@ -46,7 +46,7 @@ describe("QR login dialog", () => {
     });
     open();
     await tick(0);
-    const dialog = screen.getByRole("dialog", { name: "B 站官方登录二维码" });
+    const dialog = screen.getByRole("dialog", { name: "Bilibili 官方登录二维码" });
     const mark = dialog.querySelector("h2 svg[data-platform-icon]");
     expect(mark?.getAttribute("aria-hidden")).toBe("true");
     await tick(0);
@@ -74,7 +74,7 @@ describe("QR login dialog", () => {
     });
     open(onConfirmed);
     await tick(0);
-    const dialog = screen.getByRole("dialog", { name: "B 站官方登录二维码" });
+    const dialog = screen.getByRole("dialog", { name: "Bilibili 官方登录二维码" });
     await tick(0);
     expect(within(dialog).getByTestId("qr-image").getAttribute("src")).toMatch(/^data:image\/svg\+xml/u);
     expect(within(dialog).getByRole("status").textContent).toBe("等待扫码…");

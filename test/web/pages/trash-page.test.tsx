@@ -134,7 +134,7 @@ describe("TrashPage", () => {
     expect(within(fresh).getByTestId("trash-status").textContent).toBe(`${TRASH_RETENTION_DAYS} 天后彻底删除`);
     expect((within(fresh).getByTestId("trash-restore") as HTMLButtonElement).disabled).toBe(false);
     expect(expired.textContent).toContain("未命名内容");
-    expect(expired.textContent).toContain("B 站");
+    expect(expired.textContent).toContain("Bilibili");
     expect(expired.textContent).toContain("媒体 0 B");
     expect(within(expired).getByTestId("trash-status").textContent).toBe("已到期，等待清理");
     expect((within(expired).getByTestId("trash-restore") as HTMLButtonElement).disabled).toBe(true);

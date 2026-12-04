@@ -1837,8 +1837,8 @@ describe("NewPage bilibili login hint", () => {
   const VALID = { credentialStatus: "configured", hasCredential: true, status: "valid", checkedAt: 1 };
 
   it.each([
-    [NONE, "未登录 B 站，字幕会用语音转录获取·去登录"],
-    [EXPIRED, "B 站登录已失效·重新登录"],
+    [NONE, "未登录 Bilibili，字幕会用语音转录获取·去登录"],
+    [EXPIRED, "Bilibili 登录已失效·重新登录"],
   ])("ends the line with a pointer to the bilibili login when it is not valid", async (bilibili, expected) => {
     mockApi({ ...baseRoutes(), "GET /api/platform-accounts": accounts(bilibili) });
     await openPage(page(), { route: "/new" });

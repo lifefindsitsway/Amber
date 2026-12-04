@@ -304,7 +304,7 @@ test.describe("how a description reads", () => {
     expect(look.heading).toBe(false);
     // The title row's own 4 px gap, and 4 px more of its own.
     expect(look.gapToMeta).toBeCloseTo(8, 0);
-    expect(look.metaText).toContain("B 站");
+    expect(look.metaText).toContain("Bilibili");
     await expectFullWidth(page);
   });
 });

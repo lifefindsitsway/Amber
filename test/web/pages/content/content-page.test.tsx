@@ -243,7 +243,7 @@ describe("ContentPage", () => {
     mockApi({ ...contentRoutes(), "GET /api/platform-accounts": { body: accounts("expired") } });
     const { unmount } = renderApp(<ContentPage />, { route: "/contents/c1", path: "/contents/:id" });
     const banner = await screen.findByTestId("platform-login-expired");
-    expect(banner.textContent).toContain("B 站 登录已失效");
+    expect(banner.textContent).toContain("Bilibili 登录已失效");
     expect(within(banner).getByRole("link", { name: "去重新登录" }).getAttribute("href")).toBe("/settings/platform-accounts");
     unmount();
 
@@ -284,7 +284,7 @@ describe("ContentPage", () => {
     expect(published.textContent).toBe("2024-05-17");
     expect(published.getAttribute("title")).toBe("发布时间：2024-05-17 21:25");
     const row = published.parentElement;
-    expect([...(row?.children ?? [])].slice(0, 3).map((child) => child.textContent)).toEqual(["B 站", "2024-05-17", "10:00"]);
+    expect([...(row?.children ?? [])].slice(0, 3).map((child) => child.textContent)).toEqual(["Bilibili", "2024-05-17", "10:00"]);
   });
 
   it("leaves the publish date out when the Content has none", async () => {

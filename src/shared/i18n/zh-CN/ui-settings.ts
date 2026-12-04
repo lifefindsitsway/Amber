@@ -385,9 +385,9 @@ export const settings = {
     },
     qr: {
       open: "扫码登录",
-      title: "B 站官方登录二维码",
+      title: "Bilibili 官方登录二维码",
       instruction: "打开哔哩哔哩 App 扫码，在手机上确认登录",
-      image: "B 站登录二维码",
+      image: "Bilibili 登录二维码",
       pending: "等待扫码…",
       scanned: "已扫码，请在手机上确认",
       expired: "二维码已过期",
@@ -403,7 +403,7 @@ export const settings = {
       },
       official: {
         title: {
-          bilibili: "在 B 站官网登录",
+          bilibili: "在 Bilibili 官网登录",
           xiaohongshu: "在小红书官网登录",
         },
         description: {
@@ -424,11 +424,11 @@ export const settings = {
     /** The dialog shown while the platform's own login page is open in a separate window. */
     officialLogin: {
       opening: {
-        bilibili: "将在新窗口打开 B 站官网登录页，用你习惯的方式登录即可。",
+        bilibili: "将在新窗口打开 Bilibili 官网登录页，用你习惯的方式登录即可。",
         xiaohongshu: "将在新窗口打开小红书官网登录页，用你习惯的方式登录即可。",
       },
       opened: {
-        bilibili: "已在新窗口打开 B 站官网登录页，用你习惯的方式登录即可。",
+        bilibili: "已在新窗口打开 Bilibili 官网登录页，用你习惯的方式登录即可。",
         xiaohongshu: "已在新窗口打开小红书官网登录页，用你习惯的方式登录即可。",
       },
       siteLabel: "官网地址",
@@ -436,14 +436,14 @@ export const settings = {
         starting: "正在打开登录窗口…",
         waiting: "正在等待登录…",
         checking: {
-          bilibili: "正在向 B 站确认登录…",
+          bilibili: "正在向 Bilibili 确认登录…",
           xiaohongshu: "正在向小红书确认登录…",
         },
         saving: "登录成功，正在保存…",
       },
       note: "登录成功后窗口会自动关闭；也可以登录完成后直接关掉它。",
       notConfirmed: {
-        bilibili: "B 站还没有确认这次登录，请在登录窗口里完成登录",
+        bilibili: "Bilibili 还没有确认这次登录，请在登录窗口里完成登录",
         xiaohongshu: "小红书还没有确认这次登录，请在登录窗口里完成登录",
       },
       ended: {
@@ -475,7 +475,7 @@ export const settings = {
         otherWays: "改用其他方式",
       },
     },
-    lead: "登录后，Amber 能直接读取 B 站字幕，也能处理需要验证身份的视频；不登录也能处理大多数公开视频。",
+    lead: "登录后，Amber 能直接读取 Bilibili 字幕，也能处理需要验证身份的视频；不登录也能处理大多数公开视频。",
     listLabel: "平台账号",
     /** The status beside each platform's row. */
     state: {

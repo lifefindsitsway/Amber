@@ -49,7 +49,7 @@ export function packRevisionLabel(revision: PackRevisionDiff, t: TFunction, i18n
   return revisionLabel(dto, undefined, t, i18n);
 }
 
-/** 「B 站 · 12:30」: where a Content comes from and how long it is. */
+/** 「Bilibili · 12:30」: where a Content comes from and how long it is. */
 export function sourceLine(sourceKind: ContentSourceKind, durationMs: number | undefined, t: TFunction): string {
   const source = t(`contentPack.source.${sourceKind}`);
   return durationMs === undefined ? source : `${source}${t("contentPack.separator")}${formatDuration(durationMs)}`;

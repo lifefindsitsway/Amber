@@ -123,7 +123,7 @@ export const shell = {
     needSubtitleLanguage: "附带字幕时请选择字幕语言",
     uploading: "上传中…",
     uploadAnyway: "仍然上传",
-    urlPlaceholder: "粘贴视频链接，每行一个，支持 B 站、YouTube、小红书、抖音等平台",
+    urlPlaceholder: "粘贴视频链接，每行一个，支持 Bilibili、YouTube、小红书、抖音等平台",
     pasteNote: "已提取分享内容里的 {{count}} 条链接",
     /** The one line under the link box saying what was recognized in it. */
     recognized: {
@@ -198,8 +198,8 @@ export const shell = {
     unverifiedMany: "暂时无法确认其中 {{count}} 条链接能否处理",
     /** At the end of the recognition line when a bilibili link is in the box and bilibili has no valid login. */
     bilibiliLogin: {
-      none: "未登录 B 站，字幕会用语音转录获取",
-      expired: "B 站登录已失效",
+      none: "未登录 Bilibili，字幕会用语音转录获取",
+      expired: "Bilibili 登录已失效",
       login: "去登录",
       relogin: "重新登录",
     },
@@ -213,7 +213,7 @@ export const shell = {
   collectionPreview: {
     title: "预览合集",
     platform: {
-      bilibili: "B 站合集",
+      bilibili: "Bilibili 合集",
       youtube: "YouTube 播放列表",
       xiaohongshu: "小红书合集",
       douyin: "抖音合集",

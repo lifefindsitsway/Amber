@@ -84,7 +84,7 @@ describe("SearchHits", () => {
     const rows = screen.getAllByTestId("collection-hit");
     expect(rows.map((row) => row.dataset["itemId"])).toEqual(["i2", "i1"]);
     expect(rows.map((row) => within(row).getAllByRole("cell")[0]?.textContent)).toEqual(["第 2 项", "第 1 项"]);
-    expect(within(rows[0] as HTMLElement).getAllByRole("cell").map((cell) => cell.textContent).slice(3, 5)).toEqual(["B 站", "1:30"]);
+    expect(within(rows[0] as HTMLElement).getAllByRole("cell").map((cell) => cell.textContent).slice(3, 5)).toEqual(["Bilibili", "1:30"]);
   });
 
   it("opens the excerpt's sentence from a hit's right-click menu, without a removal entry", () => {

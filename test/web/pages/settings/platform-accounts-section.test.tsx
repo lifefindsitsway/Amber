@@ -14,7 +14,7 @@ vi.mock("../../../../src/web/desktop/bridge.ts", async (importOriginal) => ({
   ...(await import("../../../fixtures/web/desktop-bridge.ts")).fakeBridge,
 }));
 
-const LEAD = "登录后，Amber 能直接读取 B 站字幕，也能处理需要验证身份的视频；不登录也能处理大多数公开视频。";
+const LEAD = "登录后，Amber 能直接读取 Bilibili 字幕，也能处理需要验证身份的视频；不登录也能处理大多数公开视频。";
 const TRUST = "登录信息保存在当前 Amber 服务器，仅在信任该服务器管理员时导入";
 const RISK = "使用登录信息访问可能触发小红书对账号的风控，建议使用不常用的账号";
 const UNCONFIRMED = "已保存，正在确认是否有效…";
@@ -124,7 +124,7 @@ describe("PlatformAccountsSection layout", () => {
     const list = screen.getByRole("list", { name: "平台账号" });
     const rows = within(list).getAllByRole("listitem");
     expect(rows.map((item) => item.getAttribute("data-testid"))).toEqual(["account-row-bilibili", "account-row-youtube", "account-row-xiaohongshu", "account-row-douyin"]);
-    expect(rows.map((item) => item.querySelector("p")?.textContent)).toEqual(["B 站", "YouTube", "小红书", "抖音"]);
+    expect(rows.map((item) => item.querySelector("p")?.textContent)).toEqual(["Bilibili", "YouTube", "小红书", "抖音"]);
     // Each row starts with its platform's mark, decorative only.
     for (const item of rows) {
       const icon = item.querySelector("svg[data-platform-icon]");
@@ -577,7 +577,7 @@ describe("PlatformAccountsSection logins", () => {
     await waitFor(() => expect(screen.getByTestId("account-bilibili").textContent).toBe("未登录"));
     expect(calls.some((call) => call.method === "DELETE" && call.path === "/api/platform-accounts/bilibili")).toBe(true);
     expect(toggle("bilibili").getAttribute("aria-expanded")).toBe("false");
-    expect(screen.getByTestId("account-live-bilibili").textContent).toContain("B 站：未登录。");
+    expect(screen.getByTestId("account-live-bilibili").textContent).toContain("Bilibili：未登录。");
     // Outside the desktop client there is no player session to clear.
     expect(fakeShell.clearBilibiliPlayerSession).not.toHaveBeenCalled();
     expect(screen.queryByRole("alert")).toBeNull();
@@ -653,11 +653,11 @@ describe("PlatformAccountsSection logins", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     fireEvent.click(login);
     await tick(0);
-    const dialog = screen.getByRole("dialog", { name: "在 B 站官网登录" });
+    const dialog = screen.getByRole("dialog", { name: "在 Bilibili 官网登录" });
     expect(within(dialog).getByRole("status").textContent).toBe("正在等待登录…");
     await tick(HOST_BROWSER_LOGIN_POLL_MS);
     await tick(HOST_BROWSER_LOGIN_POLL_MS);
-    expect(within(dialog).getByRole("status").textContent).toBe("正在向 B 站确认登录…");
+    expect(within(dialog).getByRole("status").textContent).toBe("正在向 Bilibili 确认登录…");
     await tick(HOST_BROWSER_LOGIN_POLL_MS);
     await tick(0);
     // The dialog closed once the list was read again with the stored login.
@@ -665,7 +665,7 @@ describe("PlatformAccountsSection logins", () => {
     expect(lists(calls)).toBe(2);
     await tick(HOST_BROWSER_LOGIN_POLL_MS);
     expect(screen.getByTestId("account-bilibili").textContent).toBe("登录有效");
-    expect(screen.getByTestId("account-live-bilibili").textContent).toContain("B 站：登录有效。");
+    expect(screen.getByTestId("account-live-bilibili").textContent).toContain("Bilibili：登录有效。");
     // Checked by the server before it was stored: nothing to confirm again, nothing to cancel.
     expect(checks(calls)).toEqual([]);
     expect(calls.filter((call) => call.method === "DELETE")).toHaveLength(0);
@@ -687,9 +687,9 @@ describe("PlatformAccountsSection logins", () => {
       SAME_MACHINE,
     );
     fireEvent.click(await screen.findByTestId("official-login-bilibili"));
-    const dialog = await screen.findByRole("dialog", { name: "在 B 站官网登录" });
+    const dialog = await screen.findByRole("dialog", { name: "在 Bilibili 官网登录" });
     fireEvent.click(within(dialog).getByRole("button", { name: "改用扫码登录" }));
-    await screen.findByRole("dialog", { name: "B 站官方登录二维码" });
+    await screen.findByRole("dialog", { name: "Bilibili 官方登录二维码" });
     expect(screen.getAllByRole("dialog")).toHaveLength(1);
     expect(calls.filter((call) => call.method === "DELETE").map((call) => call.path)).toEqual(["/api/platform-accounts/bilibili/host-login/h1"]);
     expect(calls.some((call) => call.method === "POST" && call.path === "/api/platform-accounts/bilibili/qr")).toBe(true);
@@ -710,7 +710,7 @@ describe("PlatformAccountsSection logins", () => {
       () => methods,
     );
     fireEvent.click(await screen.findByTestId("official-login-bilibili"));
-    const dialog = await screen.findByRole("dialog", { name: "在 B 站官网登录" });
+    const dialog = await screen.findByRole("dialog", { name: "在 Bilibili 官网登录" });
     await waitFor(() => expect(within(dialog).getByRole("status").textContent).toBe("只能在运行 Amber 的这台电脑上打开官网登录窗口"));
     await waitFor(() => expect(lists(calls)).toBe(2));
     expect(within(dialog).getByRole("button", { name: "改用扫码登录" })).toBeTruthy();

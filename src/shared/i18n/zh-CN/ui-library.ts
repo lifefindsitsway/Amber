@@ -123,7 +123,7 @@ export const library = {
     itemCount: "{{count}} 项",
     updatedAt: "更新于 {{date}}",
     empty: "还没有合集",
-    emptyHint: "导入 B 站合集、YouTube 播放列表或抖音合集时会自动建立合集，也可以手动新建",
+    emptyHint: "导入 Bilibili 合集、YouTube 播放列表或抖音合集时会自动建立合集，也可以手动新建",
   },
   collection: {
     edit: "编辑",

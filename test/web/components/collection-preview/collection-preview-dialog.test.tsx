@@ -111,7 +111,7 @@ describe("CollectionPreviewDialog choosing entries", () => {
     expect(inspect.requests[0]).toEqual({ url: SERIES, collectionId: "col1" });
     expect(screen.getByRole("dialog", { name: "示例合集" })).toBeTruthy();
     // Platform, counts and the known length of what is chosen (one chosen entry has none).
-    expect(within(dialog()).getByTestId("preview-summary").textContent).toBe("B 站合集· 共 6 项· 已选 3 项· 已知时长合计约 1 小时 12 分");
+    expect(within(dialog()).getByTestId("preview-summary").textContent).toBe("Bilibili 合集· 共 6 项· 已选 3 项· 已知时长合计约 1 小时 12 分");
     expect(chosen()).toEqual(["BV1new", "BV1lib", "BV1run"]);
     expect(within(row("BV1new")).queryByTestId("preview-entry-state")).toBeNull();
     expect(within(row("BV1new")).getByTestId("preview-entry-parts").textContent).toBe("共 3 个分 P，只导入第 1 个");

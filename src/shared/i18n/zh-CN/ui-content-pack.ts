@@ -12,7 +12,7 @@ export const contentPack = {
   /** Brackets a platform title often carries itself; a title wrapped in them is cited as it is. */
   titleMarks: { open: "《", close: "》" },
   source: {
-    bilibili: "B 站",
+    bilibili: "Bilibili",
     youtube: "YouTube",
     xiaohongshu: "小红书",
     douyin: "抖音",

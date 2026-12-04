@@ -89,12 +89,12 @@ describe("official login dialog on a server's own machine", () => {
     const { calls } = mockApi({ "GET /api/platform-accounts": LIST, [`POST ${BILIBILI_HOST}`]: ATTEMPT(), [`GET ${BILIBILI_HOST}/h1`]: { body: { status: "waiting" } } });
     render(callbacks());
     const opened = await start();
-    expect(within(opened).getByRole("heading", { name: "在 B 站官网登录" })).toBeTruthy();
+    expect(within(opened).getByRole("heading", { name: "在 Bilibili 官网登录" })).toBeTruthy();
     expect(opened.querySelector("h2 svg[data-platform-icon]")?.getAttribute("aria-hidden")).toBe("true");
     const site = within(opened).getByTestId("official-login-site");
     expect(site.textContent).toContain("passport.bilibili.com");
     expect(site.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
-    expect(opened.textContent).toContain("已在新窗口打开 B 站官网登录页，用你习惯的方式登录即可。");
+    expect(opened.textContent).toContain("已在新窗口打开 Bilibili 官网登录页，用你习惯的方式登录即可。");
     expect(status().textContent).toBe("正在等待登录…");
     expect(opened.textContent).toContain(NOTE);
     expect(within(opened).getByTestId("login-trust").textContent).toBe(TRUST);
@@ -132,7 +132,7 @@ describe("official login dialog on a server's own machine", () => {
     render(done);
     await start();
     await tick(HOST_BROWSER_LOGIN_POLL_MS);
-    expect(status().textContent).toBe("正在向 B 站确认登录…");
+    expect(status().textContent).toBe("正在向 Bilibili 确认登录…");
     expect(within(dialog()).getByTestId("official-login-status").getAttribute("data-look")).toBe("progress");
     await tick(HOST_BROWSER_LOGIN_POLL_MS);
     // Stored by the server; the dialog waits for the page to show it.

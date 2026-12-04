@@ -91,7 +91,7 @@ export const common = {
     none: "已导入",
   },
   source: {
-    bilibili: "B 站",
+    bilibili: "Bilibili",
     youtube: "YouTube",
     xiaohongshu: "小红书",
     douyin: "抖音",
