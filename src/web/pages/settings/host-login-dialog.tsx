@@ -110,6 +110,8 @@ export interface OfficialLoginOptions {
   onUseQr: (() => void) | undefined;
   /** The way out that always exists: importing cookies by hand. */
   onUseCookies: () => void;
+  /** A warning to read before logging in (the risk a logged-in visit carries for the account), shown above the attempt's state. */
+  notice?: ReactNode;
 }
 
 /**
@@ -377,6 +379,7 @@ export function useOfficialLogin(options: OfficialLoginOptions): { start: () => 
       }
     >
       <div className="flex flex-col gap-4" data-phase={phase.kind}>
+        {options.notice}
         {live ? <p className="text-sm">{t(`settings.platformAccounts.officialLogin.${phase.kind === "starting" ? "opening" : "opened"}.${platform}`)}</p> : null}
         <PhaseCard
           phase={phase}

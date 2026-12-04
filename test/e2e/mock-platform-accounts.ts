@@ -19,6 +19,8 @@ export interface PlatformAccountsMockOptions {
   hostStart?: "ok" | "busy" | "remote" | HostBrowserUnavailableReason;
   /** What the attempt reports, one per poll; the last one repeats. A `confirmed` stores a valid login. */
   hostStatuses?: HostLoginStatus[];
+  /** Platforms that start with a login confirmed a moment ago (so opening the page checks nothing). */
+  loggedIn?: readonly (typeof LOGIN_PLATFORMS)[number][];
 }
 
 export interface PlatformAccountsMock {
@@ -36,6 +38,9 @@ const LOGIN_PLATFORMS = ["bilibili", "youtube", "xiaohongshu"] as const;
 export async function installPlatformAccountsMock(page: Page, options: PlatformAccountsMockOptions): Promise<PlatformAccountsMock> {
   const requests: string[] = [];
   const accounts = new Map<string, PlatformAccountDto>(LOGIN_PLATFORMS.map((platform) => [platform, platformAccountDtoSchema.parse({ platform, credentialStatus: "missing", hasCredential: false })]));
+  for (const platform of options.loggedIn ?? []) {
+    accounts.set(platform, platformAccountDtoSchema.parse({ platform, credentialStatus: "configured", hasCredential: true, status: "valid", checkedAt: Date.now() }));
+  }
   const statuses = [...(options.hostStatuses ?? ["waiting"])];
   const json = (route: Route, status: number, body?: unknown) =>
     route.fulfill({ status, contentType: "application/json", ...(body === undefined ? {} : { body: JSON.stringify(body) }) }).catch(() => undefined);

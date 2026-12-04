@@ -92,6 +92,18 @@ const OUTLINED_SM = buttonClass("secondary", "sm").split(/\s+/).filter((name) =>
 const looksOutlined = (element: HTMLElement) => OUTLINED_SM.every((name) => element.classList.contains(name));
 /** The ways listed in a row's open panel, by their test ids. */
 const ways = (platform: string) => [...screen.getByTestId(`account-ways-${platform}`).children].map((item) => item.getAttribute("data-testid"));
+/** Xiaohongshu's own login button in its row, the left half of its split button. */
+const xiaohongshuLogin = () => within(row("xiaohongshu")).getByTestId("official-login-xiaohongshu");
+
+/** Asserts a row's entry is one outlined split button: the given login half, then the unnamed chevron half that toggles the panel. */
+function expectSplit(platform: string, login: HTMLElement, text: string): void {
+  expect(login.textContent).toBe(text);
+  expect(looksOutlined(login)).toBe(true);
+  expect([...(toggle(platform).parentElement as HTMLElement).children]).toEqual([login, toggle(platform)]);
+  expect(toggle(platform).textContent).toBe("");
+  expect(toggle(platform).getAttribute("aria-label")).toBe("更多登录方式");
+  expect(looksOutlined(toggle(platform))).toBe(true);
+}
 
 async function expand(platform: string): Promise<HTMLElement> {
   fireEvent.click(toggle(platform));
@@ -275,17 +287,69 @@ describe("PlatformAccountsSection entries", () => {
     expect(primaryButtons()).toHaveLength(0);
   });
 
-  it("opens the official login page from bilibili's row on a server opened on its own machine", async () => {
+  it("opens the official login pages of bilibili and Xiaohongshu from their rows on a server opened on its own machine", async () => {
     setup("server", allNone(), {}, undefined, SAME_MACHINE);
     const login = await screen.findByTestId("official-login-bilibili");
-    expect(login.textContent).toBe("登录");
+    expectSplit("bilibili", login, "登录");
     expect(primaryButtons()).toHaveLength(0);
-    expect(looksOutlined(login)).toBe(true);
-    expect(looksOutlined(toggle("xiaohongshu"))).toBe(true);
     expect(within(row("bilibili")).queryByRole("button", { name: "扫码登录" })).toBeNull();
-    // Xiaohongshu offers its own login page too, behind the same outlined button; YouTube reads no browser for a member.
-    expect(toggle("xiaohongshu").textContent).toBe("登录");
+    // Xiaohongshu's login page opens from the same kind of split button; YouTube reads no browser for a member.
+    expectSplit("xiaohongshu", xiaohongshuLogin(), "登录");
     expect(toggle("youtube").textContent).toBe("导入登录信息");
+    // The official page offers its own QR code, so the panel does not list bilibili's again.
+    await expand("bilibili");
+    expect(screen.queryByTestId("way-qr-bilibili")).toBeNull();
+    expect(ways("bilibili")).toEqual(["account-other-ways"]);
+  });
+
+  it("opens Xiaohongshu's login page straight from its row, the dialog repeating the risk the panel states", async () => {
+    const { calls } = setup(
+      "server",
+      allNone(),
+      {
+        "POST /api/platform-accounts/xiaohongshu/host-login": { body: { attemptId: "x1", expiresAt: Date.now() + 600_000 } },
+        "GET /api/platform-accounts/xiaohongshu/host-login/x1": { body: { status: "waiting" } },
+        "DELETE /api/platform-accounts/xiaohongshu/host-login/x1": { status: 204 },
+      },
+      undefined,
+      SAME_MACHINE,
+    );
+    await screen.findByTestId("account-row-xiaohongshu");
+    const login = xiaohongshuLogin();
+    login.focus();
+    fireEvent.click(login);
+    const dialog = await screen.findByRole("dialog", { name: "在小红书官网登录" });
+    // Started at once: the panel stays closed and nothing else was asked of the server.
+    expect(toggle("xiaohongshu").getAttribute("aria-expanded")).toBe("false");
+    await waitFor(() => expect(within(dialog).getByRole("status").textContent).toBe("正在等待登录…"));
+    expect(calls.filter((call) => call.method === "POST").map((call) => call.path)).toEqual(["/api/platform-accounts/xiaohongshu/host-login"]);
+    const risk = within(dialog).getByTestId("xiaohongshu-login-risk");
+    expect(risk.textContent).toBe(RISK);
+    expect(follows(risk, within(dialog).getByRole("status"))).toBe(true);
+    // Xiaohongshu has no QR login of Amber's own to switch to.
+    expect(within(dialog).queryByTestId("official-login-use-qr")).toBeNull();
+    fireEvent.click(within(dialog).getByTestId("official-login-cancel"));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(login));
+    expect(calls.filter((call) => call.method === "DELETE").map((call) => call.path)).toEqual(["/api/platform-accounts/xiaohongshu/host-login/x1"]);
+  });
+
+  it("repeats the risk only in Xiaohongshu's login dialog, not in bilibili's", async () => {
+    setup(
+      "server",
+      allNone(),
+      {
+        "POST /api/platform-accounts/bilibili/host-login": { body: { attemptId: "h1", expiresAt: Date.now() + 600_000 } },
+        "GET /api/platform-accounts/bilibili/host-login/h1": { body: { status: "waiting" } },
+      },
+      undefined,
+      SAME_MACHINE,
+    );
+    fireEvent.click(await screen.findByTestId("official-login-bilibili"));
+    const dialog = await screen.findByRole("dialog", { name: "在 Bilibili 官网登录" });
+    await waitFor(() => expect(within(dialog).getByRole("status").textContent).toBe("正在等待登录…"));
+    expect(within(dialog).queryByText(RISK)).toBeNull();
+    expect(within(dialog).queryByTestId("bilibili-login-risk")).toBeNull();
   });
 
   it("offers reading a browser of the server's machine to an administrator there, with a hint for that machine", async () => {
@@ -308,15 +372,14 @@ describe("PlatformAccountsSection entries", () => {
     expect(ways("youtube")).toEqual(["account-other-ways"]);
   });
 
-  it("opens the client's bilibili login window from its row, and offers reading a browser for YouTube and the Xiaohongshu login page", async () => {
+  it("opens the client's bilibili and Xiaohongshu login windows from their rows, and offers reading a browser for YouTube", async () => {
     fakeShell.desktop = true;
     setup("local", allNone());
     const login = await screen.findByTestId("bilibili-login");
-    expect(login.textContent).toBe("登录");
+    expectSplit("bilibili", login, "登录");
     expect(primaryButtons()).toHaveLength(0);
-    expect(looksOutlined(login)).toBe(true);
     await waitFor(() => expect(toggle("youtube").textContent).toBe("从浏览器读取"));
-    expect(toggle("xiaohongshu").textContent).toBe("登录");
+    expectSplit("xiaohongshu", await within(row("xiaohongshu")).findByTestId("official-login-xiaohongshu"), "登录");
     expect(screen.queryByRole("button", { name: "扫码登录" })).toBeNull();
   });
 
@@ -333,17 +396,18 @@ describe("PlatformAccountsSection entries", () => {
   it.each([
     ["a server on its own machine", "server", SAME_MACHINE_ADMIN],
     ["the client", "local", METHODS.local],
-  ] as const)("asks to log in to Xiaohongshu again, not to re-import, where its login page opens (%s)", async (_where, mode, methods) => {
+  ] as const)("asks to log in to Xiaohongshu again from its row, not to re-import, where its login page opens (%s)", async (_where, mode, methods) => {
     fakeShell.desktop = mode === "local";
     setup(mode, LOGIN_PLATFORMS.map((platform) => EXPIRED(platform)), {}, undefined, methods);
     await screen.findByTestId("account-row-xiaohongshu");
-    await waitFor(() => expect(toggle("xiaohongshu").textContent).toBe("重新登录"));
-    expect(looksOutlined(toggle("xiaohongshu"))).toBe(true);
+    expectSplit("xiaohongshu", await within(row("xiaohongshu")).findByTestId("official-login-xiaohongshu"), "重新登录");
     // YouTube's ways in are imports either way.
     expect(toggle("youtube").textContent).toBe("重新导入");
+    // The row's button is the official page; the panel offers only what it does not.
     const opened = await expand("xiaohongshu");
-    expect(ways("xiaohongshu")[0]).toBe("way-official-xiaohongshu");
-    expect(within(opened).getByTestId("official-login-xiaohongshu")).toBeTruthy();
+    expect(ways("xiaohongshu")).toEqual(["account-other-ways"]);
+    expect(within(opened).queryByTestId("official-login-xiaohongshu")).toBeNull();
+    expect(within(row("xiaohongshu")).getAllByTestId("official-login-xiaohongshu")).toHaveLength(1);
   });
 
   it("has no main button once bilibili is logged in, and manages each login from its panel before its ways in", async () => {
@@ -354,9 +418,11 @@ describe("PlatformAccountsSection entries", () => {
     const opened = await expand("bilibili");
     const manage = within(opened).getByTestId("account-manage-bilibili");
     expect(within(manage).getAllByRole("button").map((button) => button.textContent)).toEqual(["重新检测", "重新登录", "移除登录"]);
-    // Logging in again uses the official page; the list then offers only what that button does not.
+    // Logging in again uses the official page, which offers its own QR code: the list keeps only the cookie import.
     expect(within(manage).getByTestId("official-login-bilibili")).toBeTruthy();
-    expect(ways("bilibili")).toEqual(["way-qr-bilibili", "account-other-ways"]);
+    expect(ways("bilibili")).toEqual(["account-other-ways"]);
+    expect(within(opened).queryByTestId("way-qr-bilibili")).toBeNull();
+    expect(within(opened).queryByTestId("qr-login-bilibili")).toBeNull();
     expect(follows(manage, within(opened).getByRole("list", { name: "登录方式" }))).toBe(true);
     expect(within(opened).queryByRole("textbox")).toBeNull();
     expect(primaryButtons()).toHaveLength(0);
@@ -370,14 +436,14 @@ describe("PlatformAccountsSection ways in", () => {
       "a server on its own machine",
       "server",
       SAME_MACHINE_ADMIN,
-      { bilibili: ["way-qr-bilibili", "account-other-ways"], youtube: ["way-browser-youtube", "account-other-ways"], xiaohongshu: ["way-official-xiaohongshu", "account-other-ways"] },
+      { bilibili: ["account-other-ways"], youtube: ["way-browser-youtube", "account-other-ways"], xiaohongshu: ["account-other-ways"] },
     ],
-    ["the client", "local", METHODS.local, { bilibili: ["account-other-ways"], youtube: ["way-browser-youtube", "account-other-ways"], xiaohongshu: ["way-official-xiaohongshu", "account-other-ways"] }],
+    ["the client", "local", METHODS.local, { bilibili: ["account-other-ways"], youtube: ["way-browser-youtube", "account-other-ways"], xiaohongshu: ["account-other-ways"] }],
   ] as const)("lists each way once, the cookie import last, on %s", async (_where, mode, methods, expected) => {
     fakeShell.desktop = mode === "local";
     setup(mode, allNone(), {}, undefined, methods);
     await screen.findByTestId("account-row-bilibili");
-    if (mode === "local") await waitFor(() => expect(toggle("xiaohongshu").textContent).toBe("登录"));
+    if (mode === "local") await within(row("xiaohongshu")).findByTestId("official-login-xiaohongshu");
     for (const platform of LOGIN_PLATFORMS) {
       await expand(platform);
       expect(ways(platform)).toEqual(expected[platform]);
@@ -385,14 +451,14 @@ describe("PlatformAccountsSection ways in", () => {
     }
   });
 
-  it("describes each way and keeps the cookie form folded until asked for", async () => {
+  it("keeps the cookie form folded until asked for, with no second QR or official-page way beside the row's button", async () => {
     setup("server", allNone(), {}, undefined, SAME_MACHINE);
     await screen.findByTestId("account-row-bilibili");
     const opened = await expand("bilibili");
-    const qr = within(opened).getByTestId("way-qr-bilibili");
-    expect(qr.textContent).toContain("使用哔哩哔哩 App 扫码");
-    expect(qr.textContent).toContain("打开 App 扫一扫，在手机上确认");
-    expect(within(qr).getByRole("button", { name: "扫码登录" }).className).not.toContain("bg-accent-glow");
+    // The row's button opens bilibili's official page, whose QR code makes a listed one redundant.
+    expect(within(opened).queryByTestId("way-qr-bilibili")).toBeNull();
+    expect(within(opened).queryByTestId("way-official-bilibili")).toBeNull();
+    expect(within(opened).queryByRole("button", { name: "扫码登录" })).toBeNull();
     const disclosure = within(opened).getByTestId("cookies-disclosure-bilibili");
     expect(disclosure.textContent).toContain(COOKIES);
     expect(disclosure.getAttribute("aria-expanded")).toBe("false");
@@ -404,11 +470,11 @@ describe("PlatformAccountsSection ways in", () => {
     fireEvent.click(disclosure);
     expect(within(opened).queryByRole("textbox")).toBeNull();
 
+    // Xiaohongshu's official page opens from its row, so its panel does not list it again.
     const xiaohongshu = await expand("xiaohongshu");
-    const official = within(xiaohongshu).getByTestId("way-official-xiaohongshu");
-    expect(official.textContent).toContain("在小红书官网登录");
-    expect(official.textContent).toContain("扫码或手机号验证码登录");
-    expect(within(official).getByRole("button", { name: "打开登录窗口" })).toBeTruthy();
+    expect(within(xiaohongshu).queryByTestId("way-official-xiaohongshu")).toBeNull();
+    expect(within(xiaohongshu).queryByRole("button", { name: "打开登录窗口" })).toBeNull();
+    expect(ways("xiaohongshu")).toEqual(["account-other-ways"]);
   });
 
   it("says where a login is kept and the Xiaohongshu risk at the top of the panel, before any way in", async () => {
@@ -425,21 +491,29 @@ describe("PlatformAccountsSection ways in", () => {
       expect(follows(trust, button)).toBe(true);
       expect(follows(risk, button)).toBe(true);
     }
-    expect(within(opened).getByTestId("official-login-xiaohongshu").getAttribute("aria-describedby")).toContain("cookies-xiaohongshu-risk");
+    // The panel's ways: only the cookie import, read with both notices.
+    expect(ways("xiaohongshu")).toEqual(["account-other-ways"]);
     const field = openCookies(opened, "xiaohongshu");
     expect(field.getAttribute("aria-describedby")).toContain("cookies-xiaohongshu-risk");
+    expect(field.getAttribute("aria-describedby")).toContain("account-trust-xiaohongshu");
     // Only Xiaohongshu carries the risk.
     const youtube = await expand("youtube");
     expect(within(youtube).queryByText(RISK)).toBeNull();
   });
 
-  it("warns about Xiaohongshu in the client too, where the server hint is absent", async () => {
+  it("warns about Xiaohongshu in the client too, where the server hint is absent, in its panel and in its login window's dialog", async () => {
     fakeShell.desktop = true;
+    fakeShell.openXiaohongshuLogin.mockReturnValue(new Promise(() => undefined));
     setup("local", allNone());
-    await waitFor(() => expect(toggle("xiaohongshu").textContent).toBe("登录"));
+    await screen.findByTestId("account-row-xiaohongshu");
+    const login = await within(row("xiaohongshu")).findByTestId("official-login-xiaohongshu");
     const opened = await expand("xiaohongshu");
-    expect(follows(within(opened).getByText(RISK), within(opened).getByTestId("official-login-xiaohongshu"))).toBe(true);
+    expect(follows(within(opened).getByText(RISK), within(opened).getByTestId("cookies-disclosure-xiaohongshu"))).toBe(true);
     expect(screen.queryByTestId("cookies-trust-hint")).toBeNull();
+    fireEvent.click(login);
+    const dialog = await screen.findByRole("dialog", { name: "在小红书官网登录" });
+    expect(within(dialog).getByTestId("xiaohongshu-login-risk").textContent).toBe(RISK);
+    expect(fakeShell.openXiaohongshuLogin).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -723,7 +797,7 @@ describe("PlatformAccountsSection logins", () => {
     expect(primaryButtons()).toHaveLength(0);
   });
 
-  it("opens the cookie form, with the cursor in it, when the official page cannot be used", async () => {
+  it("opens the cookie form, with the cursor in it, when the official page opened from the row cannot be used", async () => {
     setup(
       "server",
       allNone(),
@@ -737,10 +811,12 @@ describe("PlatformAccountsSection logins", () => {
       SAME_MACHINE,
     );
     await screen.findByTestId("account-row-xiaohongshu");
-    const opened = await expand("xiaohongshu");
-    fireEvent.click(within(opened).getByTestId("official-login-xiaohongshu"));
+    fireEvent.click(xiaohongshuLogin());
     const dialog = await screen.findByRole("dialog", { name: "在小红书官网登录" });
     await waitFor(() => expect(within(dialog).getByRole("status").textContent).toBe("这台电脑上没有找到 Chrome、Chromium 或 Edge"));
+    expect(within(dialog).getByTestId("xiaohongshu-login-risk").textContent).toBe(RISK);
+    // The panel was closed: the way out opens it, at the cookie form.
+    expect(toggle("xiaohongshu").getAttribute("aria-expanded")).toBe("false");
     fireEvent.click(within(dialog).getByRole("button", { name: "导入 cookies" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await waitFor(() => expect(document.activeElement).toBe(within(panel("xiaohongshu")).getByLabelText(COOKIES)));
@@ -847,9 +923,9 @@ describe("PlatformAccountsSection in the desktop client", () => {
         return { body: VALID("xiaohongshu") };
       },
     });
-    await waitFor(() => expect(toggle("xiaohongshu").textContent).toBe("登录"));
-    const opened = await expand("xiaohongshu");
-    fireEvent.click(within(opened).getByTestId("official-login-xiaohongshu"));
+    // Started from the row's own button, without opening the panel.
+    await screen.findByTestId("account-row-xiaohongshu");
+    fireEvent.click(await within(row("xiaohongshu")).findByTestId("official-login-xiaohongshu"));
     await waitFor(() => expect(screen.getByTestId("account-xiaohongshu").textContent).toBe("登录有效"));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(calls.filter((call) => call.method === "PUT").map((call) => call.body)).toEqual([{ value: XHS, confirm: true }]);
@@ -909,5 +985,215 @@ describe("PlatformAccountsSection in the desktop client", () => {
     await waitFor(() => expect(toggle("youtube").textContent).toBe("从浏览器读取"));
     const opened = await expand("youtube");
     await waitFor(() => expect((within(opened).getByLabelText("浏览器") as HTMLSelectElement).value).toBe("firefox"));
+  });
+});
+
+describe("PlatformAccountsSection logging in again", () => {
+  type Where = "client" | "sameMachine" | "otherServer";
+  type State = "none" | "valid" | "expired" | "unknown";
+  const WHERE: Record<Where, { mode: RunMode; methods: PlatformLoginMethodsDto }> = {
+    client: { mode: "local", methods: METHODS.local },
+    sameMachine: { mode: "server", methods: SAME_MACHINE },
+    otherServer: { mode: "server", methods: METHODS.server },
+  };
+  const ACCOUNT: Record<State, (platform: LoginPlatform) => Account> = { none: NONE, valid: VALID, expired: EXPIRED, unknown: SAVED };
+
+  /** What a row shows: its own button(s) beside the toggle, the toggle's text, and once open, the managed actions and the ways in. */
+  interface Expected {
+    main?: string;
+    toggle: string | null;
+    manage: string[] | undefined;
+    relogin?: string | undefined;
+    ways: string[];
+  }
+
+  /** The one button that starts a login at once on each kind of visit, if any (bilibili's main button; 重新登录). */
+  const RELOGIN: Record<Where, Record<LoginPlatform, string | undefined>> = {
+    client: { bilibili: "bilibili-login", youtube: undefined, xiaohongshu: "official-login-xiaohongshu" },
+    sameMachine: { bilibili: "official-login-bilibili", youtube: undefined, xiaohongshu: "official-login-xiaohongshu" },
+    otherServer: { bilibili: "qr-login-bilibili", youtube: undefined, xiaohongshu: undefined },
+  };
+  /**
+   * The ways a panel lists, whatever the state: the one-button way is never among them, and
+   * neither is bilibili's QR code where its official page or the client's window opens (that page
+   * offers its own QR code), so only the browser read and the cookie import remain.
+   */
+  const WAYS: Record<Where, Record<LoginPlatform, string[]>> = {
+    client: { bilibili: ["account-other-ways"], youtube: ["way-browser-youtube", "account-other-ways"], xiaohongshu: ["account-other-ways"] },
+    sameMachine: { bilibili: ["account-other-ways"], youtube: ["account-other-ways"], xiaohongshu: ["account-other-ways"] },
+    otherServer: { bilibili: ["account-other-ways"], youtube: ["account-other-ways"], xiaohongshu: ["account-other-ways"] },
+  };
+
+  function expected(where: Where, state: State, platform: LoginPlatform): Expected {
+    const relogin = RELOGIN[where][platform];
+    const loggedIn = state === "valid" || state === "unknown";
+    const showRelogin = loggedIn && relogin !== undefined;
+    const ways = WAYS[where][platform];
+    const manage = state === "none" ? undefined : showRelogin ? ["重新检测", "重新登录", "移除登录"] : ["重新检测", "移除登录"];
+    // bilibili and Xiaohongshu start their one-button way from the row: a split button whose chevron half is the toggle, unnamed by text.
+    if (platform !== "youtube" && relogin !== undefined) {
+      if (!loggedIn) return { main: state === "none" ? (relogin === "qr-login-bilibili" ? "扫码登录" : "登录") : "重新登录", toggle: null, manage, ways };
+      return { toggle: "管理", manage, relogin, ways };
+    }
+    const toggle = loggedIn
+      ? "管理"
+      : state === "expired"
+        ? "重新导入"
+        : platform === "youtube" && where === "client"
+          ? "从浏览器读取"
+          : "导入登录信息";
+    return { toggle, manage, relogin: showRelogin ? relogin : undefined, ways };
+  }
+
+  const CASES = (["client", "sameMachine", "otherServer"] as const).flatMap((where) => (["none", "valid", "expired", "unknown"] as const).map((state) => [where, state] as const));
+
+  it.each(CASES)("offers 重新登录 only where one button can start it, and lists each way once (%s, %s)", async (where, state) => {
+    const { mode, methods } = WHERE[where];
+    fakeShell.desktop = where === "client";
+    const checksAnswer = Object.fromEntries(LOGIN_PLATFORMS.map((platform) => [`POST /api/platform-accounts/${platform}/check`, { body: { status: "unknown" } }]));
+    setup(mode, LOGIN_PLATFORMS.map((platform) => ACCOUNT[state](platform)), checksAnswer, undefined, methods);
+    await screen.findByTestId("account-row-bilibili");
+    // The client is known only once the shell has answered.
+    if (where === "client") await waitFor(() => expect(within(row("bilibili")).queryByTestId("bilibili-login") !== null || toggle("bilibili").textContent === "管理").toBe(true));
+    for (const platform of LOGIN_PLATFORMS) {
+      const want = expected(where, state, platform);
+      await waitFor(() => expect(toggle(platform).textContent).toBe(want.toggle ?? ""));
+      if (want.main !== undefined) {
+        expect(within(row(platform)).getByTestId(RELOGIN[where][platform] ?? "").textContent).toBe(want.main);
+        expect(toggle(platform).getAttribute("aria-label")).toBe("更多登录方式");
+      }
+      const opened = await expand(platform);
+      const manage = within(opened).queryByTestId(`account-manage-${platform}`);
+      if (want.manage === undefined) {
+        expect(manage).toBeNull();
+      } else {
+        if (manage === null) throw new Error(`no managed actions for ${platform}`);
+        expect(within(manage).getAllByRole("button").map((button) => button.textContent)).toEqual(want.manage);
+        if (want.relogin !== undefined) expect(within(manage).getByTestId(want.relogin).textContent).toBe("重新登录");
+      }
+      expect(ways(platform)).toEqual(want.ways);
+      // bilibili's QR code is listed nowhere in the panel; on a server that opens no official page it is the row's own button or 重新登录 instead.
+      if (platform === "bilibili") {
+        expect(within(opened).queryByTestId("way-qr-bilibili")).toBeNull();
+        const qrButtons = within(row("bilibili")).queryAllByTestId("qr-login-bilibili");
+        expect(qrButtons).toHaveLength(where === "otherServer" ? 1 : 0);
+      }
+      // Nothing is offered twice in one row.
+      const ids = within(row(platform))
+        .getAllByRole("button")
+        .map((button) => button.getAttribute("data-testid"))
+        .filter((id): id is string => id !== null && /-login(-|$)/u.test(id));
+      expect(new Set(ids).size).toBe(ids.length);
+    }
+  });
+
+  it("lays out a logged-in Xiaohongshu like bilibili: notices, then check · log in again · remove, then only the cookie import", async () => {
+    setup("server", LOGIN_PLATFORMS.map((platform) => VALID(platform)), {}, undefined, SAME_MACHINE);
+    await screen.findByTestId("account-row-xiaohongshu");
+    const opened = await expand("xiaohongshu");
+    const trust = within(opened).getByTestId("cookies-trust-hint");
+    const risk = within(opened).getByTestId("xiaohongshu-import-risk");
+    expect(risk.textContent).toBe(RISK);
+    for (const button of within(opened).getAllByRole("button")) {
+      expect(follows(trust, button)).toBe(true);
+      expect(follows(risk, button)).toBe(true);
+    }
+    const manage = within(opened).getByTestId("account-manage-xiaohongshu");
+    expect(within(manage).getAllByRole("button").map((button) => button.textContent)).toEqual(["重新检测", "重新登录", "移除登录"]);
+    const relogin = within(manage).getByTestId("official-login-xiaohongshu");
+    expect(looksOutlined(relogin)).toBe(true);
+    // Like bilibili's, it starts the row's own way, which the dialog it opens prefaces with the risk.
+    expect(relogin.getAttribute("aria-describedby")).toBeNull();
+    const list = within(opened).getByRole("list", { name: "登录方式" });
+    expect(follows(manage, list)).toBe(true);
+    expect(list.parentElement?.className).toContain("border-t");
+    expect(ways("xiaohongshu")).toEqual(["account-other-ways"]);
+    expect(within(opened).queryByTestId("way-official-xiaohongshu")).toBeNull();
+    expect(within(opened).getByTestId("cookies-disclosure-xiaohongshu").getAttribute("aria-describedby")).toBeNull();
+    expect(openCookies(opened, "xiaohongshu").getAttribute("aria-describedby")).toContain("cookies-xiaohongshu-risk");
+
+    // The same structure as bilibili's managed panel.
+    const bilibili = await expand("bilibili");
+    const bilibiliManage = within(bilibili).getByTestId("account-manage-bilibili");
+    expect(within(bilibiliManage).getAllByRole("button").map((button) => button.textContent)).toEqual(["重新检测", "重新登录", "移除登录"]);
+    expect(within(bilibiliManage).getByTestId("official-login-bilibili").getAttribute("aria-describedby")).toBeNull();
+    expect(ways("bilibili")).toEqual(["account-other-ways"]);
+    expect(within(bilibili).getByRole("list", { name: "登录方式" }).parentElement?.className).toBe(list.parentElement?.className);
+    expect(bilibiliManage.parentElement?.className).toBe(manage.parentElement?.className);
+  });
+
+  it("opens Xiaohongshu's official page from 重新登录, and gives focus back to it when the dialog is closed", async () => {
+    const { calls } = setup(
+      "server",
+      [NONE("bilibili"), NONE("youtube"), VALID("xiaohongshu")],
+      {
+        "POST /api/platform-accounts/xiaohongshu/host-login": { body: { attemptId: "x1", expiresAt: Date.now() + 600_000 } },
+        "GET /api/platform-accounts/xiaohongshu/host-login/x1": { body: { status: "waiting" } },
+        "DELETE /api/platform-accounts/xiaohongshu/host-login/x1": { status: 204 },
+      },
+      undefined,
+      SAME_MACHINE,
+    );
+    await screen.findByTestId("account-row-xiaohongshu");
+    const opened = await expand("xiaohongshu");
+    const relogin = within(within(opened).getByTestId("account-manage-xiaohongshu")).getByRole("button", { name: "重新登录" });
+    relogin.focus();
+    fireEvent.click(relogin);
+    const dialog = await screen.findByRole("dialog", { name: "在小红书官网登录" });
+    await waitFor(() => expect(within(dialog).getByRole("status").textContent).toBe("正在等待登录…"));
+    expect(within(dialog).getByTestId("xiaohongshu-login-risk").textContent).toBe(RISK);
+    expect(calls.filter((call) => call.method === "POST").map((call) => call.path)).toEqual(["/api/platform-accounts/xiaohongshu/host-login"]);
+    fireEvent.click(within(dialog).getByTestId("official-login-cancel"));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(relogin));
+    expect(calls.filter((call) => call.method === "DELETE").map((call) => call.path)).toEqual(["/api/platform-accounts/xiaohongshu/host-login/x1"]);
+    // Cancelling leaves the login and the panel as they were.
+    expect(toggle("xiaohongshu").getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByTestId("account-xiaohongshu").textContent).toBe("登录有效");
+  });
+
+  it("logs in to Xiaohongshu again in the client's window, the same as from its row", async () => {
+    fakeShell.desktop = true;
+    const XHS = "# Netscape HTTP Cookie File\n.xiaohongshu.com\tTRUE\t/\tTRUE\t0\tweb_session\t<placeholder>\n";
+    fakeShell.openXiaohongshuLogin.mockResolvedValue({ cookies: XHS });
+    fakeShell.closeXiaohongshuLogin.mockResolvedValue(undefined);
+    const { calls } = setup("local", [NONE("bilibili"), NONE("youtube"), VALID("xiaohongshu")], {
+      "PUT /api/platform-accounts/xiaohongshu/cookies": { body: VALID("xiaohongshu") },
+    });
+    await screen.findByTestId("account-row-xiaohongshu");
+    const opened = await expand("xiaohongshu");
+    await waitFor(() => expect(within(opened).getByTestId("account-manage-xiaohongshu").textContent).toContain("重新登录"));
+    expect(ways("xiaohongshu")).toEqual(["account-other-ways"]);
+    expect(screen.queryByTestId("cookies-trust-hint")).toBeNull();
+    const relogin = within(opened).getByTestId("official-login-xiaohongshu");
+    expect(relogin.getAttribute("aria-describedby")).toBeNull();
+    fireEvent.click(relogin);
+    await waitFor(() => expect(calls.filter((call) => call.method === "PUT").map((call) => call.body)).toEqual([{ value: XHS, confirm: true }]));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // Stored: the panel closes and focus goes back to the row's toggle, as for bilibili.
+    await waitFor(() => expect(document.activeElement).toBe(toggle("xiaohongshu")));
+    expect(toggle("xiaohongshu").getAttribute("aria-expanded")).toBe("false");
+    expect(fakeShell.openXiaohongshuLogin).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the managed buttons where they are while a login is being checked", async () => {
+    const { calls } = setup("server", [NONE("bilibili"), NONE("youtube"), SAVED("xiaohongshu")], { "POST /api/platform-accounts/xiaohongshu/check": { body: { status: "valid" } } }, undefined, SAME_MACHINE);
+    const { release } = holdChecks();
+    await screen.findByTestId("account-row-xiaohongshu");
+    expect(screen.getByTestId("account-xiaohongshu").textContent).toBe("正在确认…");
+    const opened = await expand("xiaohongshu");
+    const manage = within(opened).getByTestId("account-manage-xiaohongshu");
+    const during = within(manage).getAllByRole("button");
+    expect(during.map((button) => button.textContent)).toEqual(["重新检测", "重新登录", "移除登录"]);
+    expect(ways("xiaohongshu")).toEqual(["account-other-ways"]);
+    release();
+    await waitFor(() => expect(checks(calls)).toEqual(["/api/platform-accounts/xiaohongshu/check"]));
+    await waitFor(() => expect(screen.getByTestId("account-xiaohongshu").textContent).not.toBe("正在确认…"));
+    const after = within(manage).getAllByRole("button");
+    expect(after.map((button) => button.textContent)).toEqual(["重新检测", "重新登录", "移除登录"]);
+    // The same elements: nothing was taken out and put back while checking.
+    expect(after[1]).toBe(during[1]);
+    expect(after[2]).toBe(during[2]);
+    expect(ways("xiaohongshu")).toEqual(["account-other-ways"]);
   });
 });

@@ -51,14 +51,14 @@ function focusedPlatform(value: string | null): LoginPlatform | undefined {
 /**
  * How each row offers a login when it has none. Every entry looks the same, an outlined
  * button of one size, so the three rows read as one list; what a login gains is said by the
- * row's second line. `direct`: the button starts bilibili's login at once (its subtitles
- * depend on it) and the chevron beside it opens the other ways; `panel`: the button opens the
- * row's panel of ways.
+ * row's second line. `direct`: the button starts the platform's own login page at once and the
+ * chevron beside it opens the other ways, so the two platforms with such a page read the same;
+ * `panel`: the button opens the row's panel of ways.
  */
 const PROMINENCE: Readonly<Record<LoginPlatform, "direct" | "panel">> = {
   bilibili: "direct",
   youtube: "panel",
-  xiaohongshu: "panel",
+  xiaohongshu: "direct",
 };
 
 function isOfficialLoginPlatform(platform: LoginPlatform): platform is OfficialLoginPlatform {
@@ -296,7 +296,11 @@ function useAnnouncement(text: string): string {
 /** A way of logging in offered in a row's panel, in the order they are listed. */
 type Way = "official" | "qr" | "browser" | "cookies";
 
-/** What the row's own main button does for a platform that has one (bilibili). */
+/**
+ * A way of logging in that one button starts at once: the client's bilibili window, the
+ * platform's official page, or bilibili's QR code. It is the row's main button when the platform
+ * has one (bilibili), and a managed login's log-in-again button.
+ */
 type MainWay = "window" | "official" | "qr";
 
 function LoginRow(props: {
@@ -387,11 +391,14 @@ function LoginRow(props: {
   const officialPlatform = isOfficialLoginPlatform(platform) ? platform : undefined;
   const officialVia = officialPlatform === undefined ? undefined : officialLoginVia(officialPlatform, desktop, methods.hostLogin);
   const qrOffered = methods.qrLogin.includes(platform);
-  const mainWay: MainWay | undefined =
-    PROMINENCE[platform] !== "direct" ? undefined : desktop && platform === "bilibili" ? "window" : officialVia !== undefined ? "official" : qrOffered ? "qr" : undefined;
+  // The way one button can start here, if any; the same for logging in again on every platform.
+  const reloginWay: MainWay | undefined = desktop && platform === "bilibili" ? "window" : officialVia !== undefined ? "official" : qrOffered ? "qr" : undefined;
+  // Only a platform whose login gains the most starts it straight from the row when logged out.
+  const mainWay: MainWay | undefined = PROMINENCE[platform] === "direct" ? reloginWay : undefined;
+  // The platform's own login page offers its QR code too, so scanning is listed only where no such page opens.
   const ways: Way[] = [
     ...(officialVia !== undefined && mainWay !== "official" ? (["official"] as const) : []),
-    ...(qrOffered && mainWay !== "qr" ? (["qr"] as const) : []),
+    ...(reloginWay === "qr" && mainWay !== "qr" ? (["qr"] as const) : []),
     ...(methods.browserCookies.includes(platform) ? (["browser"] as const) : []),
     "cookies",
   ];
@@ -412,9 +419,18 @@ function LoginRow(props: {
     onStored: storedFromLoginPage,
     onSettled: () => {
       if (expanded) collapse();
+      // Started from the row's own button, which goes away once the row is logged in: the toggle takes the focus.
+      else document.getElementById(toggleId)?.focus();
     },
     onUseQr: qrOffered ? qr.start : undefined,
     onUseCookies: revealCookies,
+    // The login button may sit in the row, away from the panel's warning, so the window's dialog repeats it.
+    notice:
+      IMPORT_RISK[platform] === undefined ? undefined : (
+        <Callout tone="warn" density="compact" testId={`${platform}-login-risk`}>
+          {t(`settings.platformAccounts.${IMPORT_RISK[platform]}`)}
+        </Callout>
+      ),
   });
 
   // Opening the page confirms a stale or unconfirmed login once; later renders never repeat it.
@@ -454,6 +470,10 @@ function LoginRow(props: {
   const state = stateOf(account);
   const checking = check.isPending;
   const loggedIn = state === "valid" || state === "unknown";
+  // Follows the stored state, never the check in flight, so the managed buttons hold still while checking.
+  const showRelogin = loggedIn && account.hasCredential && reloginWay !== undefined;
+  // Each way is offered once: what the log-in-again button starts is not listed again below it.
+  const panelWays = ways.filter((way) => !(showRelogin && way === reloginWay));
   const time = account.checkedAt === undefined ? undefined : formatDateTime(account.checkedAt, i18n.language);
   const detail =
     state === "none"
@@ -472,22 +492,23 @@ function LoginRow(props: {
   const announcement = useAnnouncement(t("settings.platformAccounts.announce", { platform: label, state: stateText, detail }));
 
   /** `joined`: the left half of the row's split button, its chevron half being the toggle. */
-  const mainButton = (text: string, joined = false) => {
+  const wayButton = (way: MainWay | undefined, text: string, joined = false, notices?: string) => {
     const className = joined ? "rounded-r-none!" : "";
-    return mainWay === "qr" ? (
-      <Button size="sm" className={className} onClick={qr.start} data-testid={`qr-login-${platform}`}>
+    return way === "qr" ? (
+      <Button size="sm" className={className} onClick={qr.start} aria-describedby={notices} data-testid={`qr-login-${platform}`}>
         {text}
       </Button>
-    ) : mainWay === "official" ? (
-      <Button size="sm" className={className} onClick={official.start} data-testid={`official-login-${platform}`}>
+    ) : way === "official" ? (
+      <Button size="sm" className={className} onClick={official.start} aria-describedby={notices} data-testid={`official-login-${platform}`}>
         {text}
       </Button>
-    ) : mainWay === "window" ? (
-      <Button size="sm" className={className} loading={login.isPending} onClick={() => login.mutate()} data-testid="bilibili-login">
+    ) : way === "window" ? (
+      <Button size="sm" className={className} loading={login.isPending} onClick={() => login.mutate()} aria-describedby={notices} data-testid="bilibili-login">
         {text}
       </Button>
     ) : null;
   };
+  const mainButton = (text: string, joined = false) => wayButton(mainWay, text, joined);
 
   // Beside a direct login button the toggle is the chevron half of one outlined split button, so
   // its outline matches the other rows' single buttons; otherwise it is the row's button.
@@ -588,7 +609,8 @@ function LoginRow(props: {
                     <Button size="sm" loading={checking} onClick={() => check.mutate()} data-testid={`account-recheck-${platform}`}>
                       {t("settings.platformAccounts.recheck")}
                     </Button>
-                    {loginInPanel ? mainButton(t("settings.platformAccounts.relogin")) : null}
+                    {/* Standing in for a way taken out of the list, it is read with the notices that way was read with. */}
+                    {showRelogin ? wayButton(reloginWay, t("settings.platformAccounts.relogin"), false, reloginWay === mainWay ? undefined : describedByNotices) : null}
                     <ConfirmButton
                       label={t("settings.platformAccounts.remove")}
                       confirmLabel={t("settings.platformAccounts.remove")}
@@ -609,7 +631,7 @@ function LoginRow(props: {
                   {t("settings.platformAccounts.methods.heading")}
                 </p>
                 <ul aria-labelledby={`account-ways-${platform}`} className="divide-y divide-line" data-testid={`account-ways-${platform}`}>
-                  {ways.map((way) =>
+                  {panelWays.map((way) =>
                     way === "official" && officialPlatform !== undefined ? (
                       <WayRow
                         key={way}

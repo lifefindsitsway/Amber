@@ -31,7 +31,7 @@ const conflict = (code: string, details?: Record<string, unknown>) => ({
   body: { error: { class: "conflict", code, retryDisposition: "never", userMessage: "", ...(details === undefined ? {} : { details }) } },
 });
 
-type Callbacks = Pick<OfficialLoginOptions, "onStored" | "onSettled" | "onUseCookies"> & { onUseQr?: () => void };
+type Callbacks = Pick<OfficialLoginOptions, "onStored" | "onSettled" | "onUseCookies" | "notice"> & { onUseQr?: () => void };
 
 /** The login with a button that starts it; the account list is mounted so a refresh can be counted. */
 function Harness(props: Callbacks & { platform: OfficialLoginOptions["platform"]; via: OfficialLoginOptions["via"] }) {
@@ -70,6 +70,7 @@ async function tick(ms: number): Promise<void> {
 const deletes = (calls: RecordedCall[]) => calls.filter((call) => call.method === "DELETE").map((call) => call.path);
 const polls = (calls: RecordedCall[], id = "h1") => calls.filter((call) => call.method === "GET" && call.path === `${BILIBILI_HOST}/${id}`).length;
 const dialog = () => screen.getByRole("dialog");
+const follows = (first: Element, second: Element) => (first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
 const status = () => within(dialog()).getByRole("status");
 
 async function start(): Promise<HTMLElement> {
@@ -358,6 +359,33 @@ describe("official login dialog on a server's own machine", () => {
     render({ ...callbacks(), platform: "xiaohongshu" });
     await start();
     expect(within(dialog()).queryByTestId("official-login-use-qr")).toBeNull();
+  });
+
+  it("shows the notice it is given first in the dialog, through every phase, and none when not given", async () => {
+    mockApi({
+      "GET /api/platform-accounts": LIST,
+      "POST /api/platform-accounts/xiaohongshu/host-login": ATTEMPT(),
+      "GET /api/platform-accounts/xiaohongshu/host-login/h1": { body: { status: "failed", reason: "launch_failed" } },
+    });
+    render({ ...callbacks(), platform: "xiaohongshu", notice: <p data-testid="login-notice">notice</p> });
+    const opened = await start();
+    const notice = within(opened).getByTestId("login-notice");
+    // First in the body: read before what the attempt is doing.
+    expect(notice.parentElement?.firstElementChild).toBe(notice);
+    expect(follows(notice, status())).toBe(true);
+    expect(status().textContent).toBe("正在等待登录…");
+    await tick(HOST_BROWSER_LOGIN_POLL_MS);
+    expect(within(dialog()).getByTestId("official-login-status").getAttribute("data-look")).not.toBe("progress");
+    expect(within(dialog()).getByTestId("login-notice")).toBe(notice);
+  });
+
+  it("adds nothing above the attempt's state without a notice", async () => {
+    mockApi({ "GET /api/platform-accounts": LIST, [`POST ${BILIBILI_HOST}`]: ATTEMPT(), [`GET ${BILIBILI_HOST}/h1`]: { body: { status: "waiting" } } });
+    render(callbacks());
+    const opened = await start();
+    const body = opened.querySelector("[data-phase]") as HTMLElement;
+    expect(body.firstElementChild?.tagName).toBe("P");
+    expect(body.firstElementChild?.textContent).toBe("已在新窗口打开 Bilibili 官网登录页，用你习惯的方式登录即可。");
   });
 });
 
