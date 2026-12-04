@@ -7,14 +7,15 @@ import { sendValidated } from "../validation.ts";
 
 /**
  * `GET /api/network/status`: the proxy configuration state and the outcome of the latest request
- * that went through the proxy, read only and never probed. The proxy address is the machine
- * owner's own setting in local mode; a server keeps its deployment's address to itself.
+ * that went through the proxy, read only and never probed. The proxy address (host and port only,
+ * credentials never kept) is the machine owner's own setting in local mode; a server shows its
+ * deployment's address to its administrators only.
  */
 export function registerNetworkRoutes(app: FastifyInstance, deps: { network: NetworkStatusReader; mode: RunMode }): void {
   app.get("/api/network/status", async (request, reply) => {
-    principalOf(request);
+    const principal = principalOf(request);
     const status = deps.network.status();
-    const body: NetworkStatusDto = deps.mode === "local" ? status : withoutProxy(status);
+    const body: NetworkStatusDto = deps.mode === "local" || principal.role === "admin" ? status : withoutProxy(status);
     return sendValidated(reply, 200, networkStatusDtoSchema, body);
   });
 }

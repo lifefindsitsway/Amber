@@ -4,7 +4,7 @@ import { SystemProxyState } from "../../../../src/server/adapters/system-proxy/s
 import { registerNetworkRoutes } from "../../../../src/server/api/routes/network.ts";
 import type { RunMode } from "../../../../src/shared/enums.ts";
 import { networkStatusDtoSchema } from "../../../../src/shared/dto/network.ts";
-import { createHarness, LOCAL_TOKEN, type Harness } from "../../../fixtures/pipeline/harness.ts";
+import { BOB_TOKEN, createHarness, LOCAL_TOKEN, type Harness } from "../../../fixtures/pipeline/harness.ts";
 
 const auth = { authorization: `Bearer ${LOCAL_TOKEN}` };
 const open: Harness[] = [];
@@ -45,13 +45,18 @@ describe("GET /api/network/status", () => {
     expect((await app.inject({ method: "POST", url: "/api/network/status", headers: auth })).statusCode).toBe(404);
   });
 
-  it("keeps the proxy address and its credentials out in server mode", async () => {
+  it("keeps the proxy address from a server's ordinary users, and its credentials from everyone", async () => {
     const state = new SystemProxyState(fromProxyEnv({ HTTPS_PROXY: "http://proxy-user:proxy-pass@10.0.0.8:3128" }));
     state.recordProxyOutcome(0, false);
     const server = await setup(state, "server");
-    const response = await server.inject({ method: "GET", url: "/api/network/status", headers: auth });
+    const response = await server.inject({ method: "GET", url: "/api/network/status", headers: { authorization: `Bearer ${BOB_TOKEN}` } });
     expect(response.json()).toEqual({ source: "env", state: "manual", lastProxyOutcome: { ok: false, at: expect.any(Number), seq: 0 } });
     expect(response.body).not.toMatch(/10\.0\.0\.8|proxy-user|proxy-pass/);
+
+    // The administrator runs the deployment and sees its address, never the credentials in it.
+    const admin = (await server.inject({ method: "GET", url: "/api/network/status", headers: auth })).body;
+    expect(JSON.parse(admin)).toEqual({ source: "env", state: "manual", proxy: { https: "10.0.0.8:3128" }, lastProxyOutcome: { ok: false, at: expect.any(Number), seq: 0 } });
+    expect(admin).not.toMatch(/proxy-user|proxy-pass/);
 
     const local = await setup(state, "local");
     const body = (await local.inject({ method: "GET", url: "/api/network/status", headers: auth })).body;

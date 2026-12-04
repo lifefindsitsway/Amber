@@ -15,6 +15,7 @@ import {
 import { TRI_STATES } from "../../../shared/enums.ts";
 import { CUSTOM_PRESET_ID, hasRegions, matchPresetAddress, normalizeBaseUrl, presetById } from "../../../shared/llm-presets.ts";
 import { useApi } from "../../api/context.tsx";
+import { refreshNetworkStatus, useSystemProxyRoute } from "../../api/network-status.ts";
 import { queryKeys, useCacheObservedModel, usePatchSettings, useProviders, useSetContextWindow, useSetModelPricing, useSettings } from "../../api/queries.ts";
 import { ModelPricingControl } from "../../components/model-pricing-dialog.tsx";
 import { ModelSelect, type ModelSelectEntry } from "../../components/model-select.tsx";
@@ -30,7 +31,6 @@ import { SuggestionInput } from "../../ui/suggestion-input.tsx";
 import { Tooltip } from "../../ui/tooltip.tsx";
 import { useDragOrder, type DragHandleProps } from "../../ui/use-drag-order.ts";
 import { VendorIcon } from "../../ui/vendor-icon.tsx";
-import { NetworkStatusLine, useSystemProxyRoute } from "./network-status.tsx";
 import { ProbeResult } from "./probe-result.tsx";
 import { ProfileEditor } from "./profile-editor.tsx";
 import { ConfirmButton, CredentialInput, describedBy, Field, fieldHintId, RequestError, SettingsBlock } from "./settings-ui.tsx";
@@ -51,7 +51,6 @@ export function ModelsSection() {
   const items = providers.data?.items ?? [];
   return (
     <div>
-      <NetworkStatusLine />
       <p className={`mb-4 ${NOTE_TEXT_CLASS}`}>{t("settings.models.intro")}</p>
       {items.length === 0 ? (
         <SettingsBlock>
@@ -371,11 +370,14 @@ function ModelRow({ profile, model, regionHint }: { profile: ProviderProfileDto;
   const [showOverride, setShowOverride] = useState(false);
   const pricing = useSetModelPricing("providers");
   const cacheObserved = useCacheObservedModel(profile.id, model.modelId);
+  const queryClient = useQueryClient();
   const systemProxy = useSystemProxyRoute();
   const probe = useMutation({
     mutationFn: () =>
       client.post(`/api/providers/${encodeURIComponent(profile.id)}/probe`, probeResultDtoSchema, { body: { modelId: model.modelId }, idempotent: true }),
     onSuccess: invalidate,
+    // The test may just have gone out through the proxy: its outcome is now the latest one.
+    onSettled: () => void refreshNetworkStatus(queryClient),
   });
   return (
     <li className="py-3" data-model={model.modelId}>

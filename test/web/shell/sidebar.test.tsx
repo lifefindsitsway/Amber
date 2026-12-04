@@ -410,10 +410,43 @@ describe("Sidebar", () => {
     mockApi(baseRoutes());
     renderApp(<Sidebar onOpenOmnibox={() => undefined} onOpenTasks={() => undefined} />, { route: "/library" });
     const card = await screen.findByTestId("account-card");
-    expect(card.textContent).toBe("系统设置");
+    expect(card.textContent).toBe("设置");
+    expect(card.querySelector("svg.lucide-settings")).not.toBeNull();
     fireEvent.keyDown(card, { key: "Enter" });
     await screen.findByRole("menuitem", { name: /关于 Amber/ });
     expect(menuLabels()).toEqual(["功能设置", "外观设置", "AI 使用量", "关于 Amberv0.0.0-test"]);
+  });
+
+  it("puts the network status under the account card, beside its button rather than in it", async () => {
+    mockApi({ ...baseRoutes(), "GET /api/network/status": { body: { source: "system", state: "manual", proxy: { http: "127.0.0.1:7890", https: "127.0.0.1:7890" } } } });
+    localStorage.removeItem("amber.sidebar.collapsed");
+    renderApp(<Sidebar onOpenOmnibox={() => undefined} onOpenTasks={() => undefined} />, { route: "/library" });
+    const card = await screen.findByTestId("account-card");
+    const status = await screen.findByTestId("sidebar-network-status");
+    await waitFor(() => expect(status.textContent).toBe("代理 127.0.0.1:7890"));
+    const row = screen.getByTestId("sidebar-network");
+    // Siblings in the footer, the status right after the card; neither contains the other.
+    expect(row.parentElement).toBe(card.parentElement);
+    expect(card.nextElementSibling).toBe(row);
+    expect(card.contains(status)).toBe(false);
+    fireEvent.pointerDown(status, { button: 0, ctrlKey: false });
+    fireEvent.click(status);
+    fireEvent.keyDown(status, { key: "Enter" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(card.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("keeps the network status under the account card in server mode and in the collapsed column", async () => {
+    mockApi({ ...baseRoutes({ mode: "server" }), "GET /api/network/status": { body: { source: "env", state: "manual" } } });
+    localStorage.setItem("amber.sidebar.collapsed", "1");
+    renderApp(<Sidebar onOpenOmnibox={() => undefined} onOpenTasks={() => undefined} />, { route: "/library", mode: "server" });
+    const card = await screen.findByTestId("account-card");
+    await waitFor(() => expect(card.getAttribute("aria-label")).toBe("admin"));
+    const status = await screen.findByTestId("sidebar-network-status");
+    expect(card.nextElementSibling).toBe(screen.getByTestId("sidebar-network"));
+    expect(status.textContent).toBe("");
+    expect(status.getAttribute("aria-label")).toBe("已配置网关");
+    localStorage.removeItem("amber.sidebar.collapsed");
   });
 
   it("opens the AI usage page right after 外观设置 in every mode", async () => {

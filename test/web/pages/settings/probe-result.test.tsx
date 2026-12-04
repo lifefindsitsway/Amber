@@ -119,7 +119,7 @@ describe("ProbeResult route tag", () => {
     const { rerender } = render(<ProbeResult result={{ ...RESULT, route: "proxy" }} regionHint={false} systemProxy />);
     expect(screen.getByTestId("probe-route").textContent).toBe("经系统代理");
     rerender(<ProbeResult result={{ ...RESULT, route: "proxy" }} regionHint={false} />);
-    expect(screen.getByTestId("probe-route").textContent).toBe("经代理");
+    expect(screen.getByTestId("probe-route").textContent).toBe("经网关");
     rerender(<ProbeResult result={{ ...RESULT, route: "direct" }} regionHint={false} systemProxy />);
     expect(screen.getByTestId("probe-route").textContent).toBe("直连");
     rerender(<ProbeResult result={RESULT} regionHint={false} systemProxy />);

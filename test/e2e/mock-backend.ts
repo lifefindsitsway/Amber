@@ -18,6 +18,7 @@ import type { ModelPricing } from "../../src/shared/model-pricing.ts";
 import { chaptersDtoSchema } from "../../src/shared/dto/chapter.ts";
 import { collectionListDtoSchema } from "../../src/shared/dto/collection.ts";
 import { importResponseSchema } from "../../src/shared/dto/import.ts";
+import { networkStatusDtoSchema } from "../../src/shared/dto/network.ts";
 import { platformAccountListDtoSchema } from "../../src/shared/dto/platform-account.ts";
 import { providerListDtoSchema, providerProfileDtoSchema, type ProviderProfileDto } from "../../src/shared/dto/provider.ts";
 import { userSettingsDtoSchema, userSettingsPatchSchema, type UserSettingsDto } from "../../src/shared/dto/settings.ts";
@@ -905,6 +906,8 @@ export async function installMockBackend(page: Page, options: MockOptions = {}):
     const routes: Record<string, () => unknown> = {
       "GET /api/version": () => versionDtoSchema.parse({ version: "0.0.0-e2e", mode }),
       "GET /api/auth/me": () => authMeDtoSchema.parse({ userId: "local", role: "admin", mode, mustChangePassword: false }),
+      // No proxy configured: the sidebar reads this on every page.
+      "GET /api/network/status": () => networkStatusDtoSchema.parse({ source: mode === "local" ? "system" : "env", state: "off" }),
       "GET /api/settings": () => settings,
       "PATCH /api/settings": () => {
         const patch = userSettingsPatchSchema.parse(request.postDataJSON());

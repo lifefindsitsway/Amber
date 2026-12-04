@@ -29,6 +29,7 @@ import { Splitter } from "../ui/splitter.tsx";
 import { TextArea, TextInput } from "../ui/text-field.tsx";
 import { Tooltip } from "../ui/tooltip.tsx";
 import { AboutDialog } from "./about-dialog.tsx";
+import { SidebarNetwork } from "./sidebar-network.tsx";
 import { SloganMark } from "./slogan-mark.tsx";
 import { useOpenTasksRequest, useTaskListRefresh } from "./task-panel.tsx";
 
@@ -111,7 +112,8 @@ function useCurrentCollection(): { collectionId?: string; contentId?: string } {
 
 /**
  * Left column, the same on every page: slogan, search and collapse, the new-summary button,
- * the fixed entries, the collections, 「最近」, the tasks entry and the account card.
+ * the fixed entries, the collections, 「最近」, the tasks entry, the account card and the network
+ * status under it.
  */
 export function Sidebar(props: { onOpenOmnibox: () => void; onOpenTasks: () => void }) {
   const { t } = useTranslation();
@@ -282,6 +284,7 @@ export function Sidebar(props: { onOpenOmnibox: () => void; onOpenTasks: () => v
           </button>
         </CollapsedTip>
         <AccountMenu collapsed={collapsed} />
+        <SidebarNetwork collapsed={collapsed} />
       </div>
       <NewCollectionDialog open={creating} onOpenChange={setCreating} />
       {collapsed ? null : (

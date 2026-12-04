@@ -301,8 +301,13 @@ export const SYSTEM_PROXY_POLL_MS = 2000;
 export const SYSTEM_PROXY_MESSAGE_MAX_BYTES = 16384;
 /** System proxy bypass entries handed to the sidecar at most; the rest are dropped. */
 export const SYSTEM_PROXY_BYPASS_MAX_ENTRIES = 512;
-/** How often the model settings re-read the network status while visible. */
+/** How often the sidebar re-reads the network status while the page is visible, in local mode. */
 export const NETWORK_STATUS_REFRESH_MS = 5000;
+/**
+ * The same in server mode: the sidebar stays open in every tab of every user, and the proxy
+ * configuration there comes from the environment and rarely changes, so it is read less often.
+ */
+export const NETWORK_STATUS_REFRESH_SERVER_MS = 30000;
 
 /**
  * Longest wait from handing the encoded request to outbound HTTP until the model first

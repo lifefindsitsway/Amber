@@ -23,7 +23,7 @@ export const shell = {
     delete: "删除",
     membership: "合集归属",
     resize: "调整侧栏宽度（双击恢复默认）",
-    localSettings: "系统设置",
+    localSettings: "设置",
     appearance: "外观设置",
     usage: "AI 使用量",
     theme: "主题",

@@ -10,7 +10,8 @@ export const NETWORK_PROXY_REASONS = ["pac", "socks", "scheme", "unparsable", "r
 /**
  * `GET /api/network/status`: the configured proxy state and the outcome of the latest request that
  * went through the proxy. Nothing is probed to produce it. `proxy` (credentials removed) is given in
- * local mode only. `lastProxyOutcome` belongs to configuration `seq` and is dropped when it changes.
+ * local mode and, on a server, to administrators only. `lastProxyOutcome` belongs to configuration
+ * `seq` and is dropped when it changes.
  */
 export const networkStatusDtoSchema = z
   .object({

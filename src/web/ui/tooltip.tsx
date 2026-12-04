@@ -89,6 +89,8 @@ export function Tooltip(props: {
   onOpenChange?: (open: boolean) => void;
   side?: "top" | "right" | "bottom" | "left";
   align?: "start" | "center" | "end";
+  /** Distance from the trigger; larger where the tooltip must clear the panel the trigger sits in. */
+  sideOffset?: number;
   className?: string;
   testId?: string;
 }) {
@@ -103,7 +105,7 @@ export function Tooltip(props: {
         <RadixTooltip.Content
           side={props.side ?? "top"}
           align={props.align ?? "center"}
-          sideOffset={6}
+          sideOffset={props.sideOffset ?? 6}
           collisionPadding={8}
           className={`${TOOLTIP_CONTENT_CLASS} ${props.className ?? ""}`}
           onClick={stop}
