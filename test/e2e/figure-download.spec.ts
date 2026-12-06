@@ -221,3 +221,92 @@ test.describe("downloading figures", () => {
     await expect(page.getByTestId("figure-insert-download")).toHaveAttribute("data-disabled", "");
   });
 });
+
+test.describe("managing the recently deleted", () => {
+  async function openManager(page: Page): Promise<void> {
+    await insertButton(page).click();
+    await page.getByTestId("figure-insert-recent").click();
+    const item = page.getByTestId("figure-insert-manage-recent");
+    // The pointer travels there in steps, as a hand does: a single jump off the submenu's trigger closes it.
+    const box = (await item.boundingBox()) as { x: number; y: number; width: number; height: number };
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 12 });
+    await page.mouse.down();
+    await page.mouse.up();
+    await expect(recentDialog(page)).toBeVisible();
+  }
+
+  test("restores several with the versions seen and says which could not be, then purges the rest behind a locked confirmation", async ({ page }) => {
+    // Deleted half a day ago, so 29 whole days are left.
+    mockFigures(page).clock = Date.now() - 12 * 60 * 60 * 1000;
+    const first = seedFigure(page, { contentId: LOCAL_CONTENT, capturedAtMs: 15_000, deleted: true });
+    const second = seedFigure(page, { contentId: LOCAL_CONTENT, source: "upload", caption: "板书", deleted: true });
+    const third = seedFigure(page, { contentId: LOCAL_CONTENT, capturedAtMs: 35_000, deleted: true });
+    await open(page);
+    await openManager(page);
+    await expect(recentDialog(page)).toContainText("图片删除后保留 30 天，到期自动彻底删除。");
+    const rows = recentDialog(page).getByTestId("figure-recent-row");
+    await expect(rows).toHaveCount(3);
+    await expect(rows.locator('[data-selected="true"]')).toHaveCount(0);
+    await expect(page.getByTestId("figure-recent-restore")).toBeDisabled();
+    await expect(page.getByTestId("figure-recent-purge")).toBeDisabled();
+    await expect(recentDialog(page).getByTestId("figure-recent-left").first()).toHaveText("29 天后自动删除");
+
+    // Another window changes one of them after this list was read.
+    changeFigureElsewhere(page, second.id, { caption: "改过的板书" });
+    await recentDialog(page).locator(`[data-figure-id="${third.id}"]`).click();
+    await recentDialog(page).locator(`[data-figure-id="${second.id}"]`).click();
+    await expect(page.getByTestId("figure-recent-selected")).toHaveText("已选 2 张");
+    await page.getByTestId("figure-recent-restore").click();
+    await expect(toast(page).first()).toContainText("已恢复 1 张图片。另有 1 张未恢复：1 张已被修改");
+    const sent = mockFigures(page).restoreBodies.map((entry) => [entry.figureId, entry.body]);
+    expect(sent).toHaveLength(2);
+    expect(Object.fromEntries(sent)).toEqual({ [third.id]: { version: 1 }, [second.id]: { version: 1 } });
+    await expect(rows).toHaveCount(2);
+    await expect(figureRow(page, third.id)).toHaveCount(1);
+
+    // Purge the two left: the confirmation starts on 「取消」 and stays while the request runs.
+    await page.getByTestId("figure-recent-all").check();
+    await page.getByTestId("figure-recent-purge").click();
+    const confirm = page.getByTestId("figure-recent-confirm");
+    await expect(confirm).toContainText("彻底删除 2 张图片？");
+    await expect(confirm).toContainText("删除后无法恢复。已下载的文件、已导出的内容包和备份不受影响。");
+    await expect(confirm.getByTestId("confirm-cancel")).toBeFocused();
+    let release: () => void = () => undefined;
+    mockFigures(page).holdPurges = new Promise((resolve) => (release = resolve));
+    await confirm.getByTestId("confirm-submit").click();
+    await expect.poll(() => mockFigures(page).purges.length).toBe(1);
+    await expect(confirm.getByTestId("confirm-cancel")).toBeDisabled();
+    await page.keyboard.press("Escape");
+    await page.mouse.click(5, 5);
+    await expect(confirm).toBeVisible();
+    release();
+    await expect(confirm).toHaveCount(0);
+    // In the list's order (newest deletion first), each at the version the confirmation was opened with.
+    expect(mockFigures(page).purges[0]?.figures).toEqual([
+      { id: second.id, version: 2 },
+      { id: first.id, version: 1 },
+    ]);
+    await expect(page.getByTestId("figure-recent-empty")).toHaveText("最近删除里没有图片");
+    await expect(toast(page).last()).toContainText("已彻底删除 2 张图片");
+    await page.getByTestId("figure-recent-close").click();
+    await expect(recentDialog(page)).toHaveCount(0);
+    expect(mockFigures(page).figures.has(first.id)).toBe(false);
+  });
+
+  test("a figure deleted in this view and removed for good loses its 「已删除 · 撤销」", async ({ page }) => {
+    const frame = seedFigure(page, { contentId: LOCAL_CONTENT, capturedAtMs: 25_000 });
+    await open(page);
+    const row = figureRow(page, frame.id);
+    await row.hover();
+    await row.getByTestId("figure-menu").click();
+    await page.getByTestId("figure-menu-delete").click();
+    await expect(reader(page).getByTestId("figure-deleted")).toHaveCount(1);
+    await openManager(page);
+    await page.getByTestId("figure-recent-all").check();
+    await page.getByTestId("figure-recent-purge").click();
+    await page.getByTestId("figure-recent-confirm").getByTestId("confirm-submit").click();
+    await expect(page.getByTestId("figure-recent-empty")).toBeVisible();
+    await page.getByTestId("figure-recent-close").click();
+    await expect(reader(page).getByTestId("figure-deleted")).toHaveCount(0);
+  });
+});

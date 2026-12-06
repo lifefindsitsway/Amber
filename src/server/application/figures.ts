@@ -8,7 +8,9 @@ import {
   type FigureListDto,
   type FigurePatchRequest,
   type FigurePlacement,
+  type FigurePurgeResult,
   type FigureUploadMeta,
+  type FigureVersionRef,
 } from "../../shared/dto/figure.ts";
 import type { Content } from "../domain/content.ts";
 import { amberError } from "../domain/errors.ts";
@@ -265,19 +267,59 @@ export class FigureService {
    * Brings a deleted figure back within its retention; a live one is returned as it is. One
    * past retention, or one no longer stored at all, is `not_found.figure_purged`: a purged
    * figure leaves no trace to tell it from an id that never existed, and both answer alike.
+   * With `version` (what the user saw in the recently deleted list) the figure must still be
+   * at it, so a batch restore never acts on a figure that was restored, edited and deleted
+   * again elsewhere meanwhile: `conflict.figure_changed` otherwise, a live one included.
    */
-  restore(principal: RequestPrincipal, figureId: string): FigureDto {
+  restore(principal: RequestPrincipal, figureId: string, version?: number): FigureDto {
     const owner = principal.userId;
     return this.options.repository.withTransaction((scope) => {
       const figure = scope.figures.get(owner, figureId);
       if (figure === undefined) purged();
       ownedContent(scope, owner, figure.contentId);
-      if (figure.deletedAt === undefined) return figureDto(figure);
       const now = this.now();
       if (!this.restorable(figure, now)) purged();
+      if (version !== undefined && figure.version !== version) changed(figure.version);
+      if (figure.deletedAt === undefined) return figureDto(figure);
       const restored = scope.figures.setDeleted(owner, figureId, undefined, now) ?? purged();
       scope.search.syncFigure(owner, restored.contentId, restored.id);
       return figureDto(restored);
+    });
+  }
+
+  /**
+   * Removes recently deleted figures for good, each only at the version the user confirmed.
+   * One transaction sorts every requested id into exactly one group: `missingIds` (no such
+   * figure for this user and Content, which includes one already purged), `liveIds` (not
+   * deleted: restored elsewhere), `changedIds` (deleted, but no longer at the version sent),
+   * `purgedIds` (removed with its image and search entry). A deleted figure past its retention
+   * that the sweep has not reached yet is purged like any other: removing it is exactly what
+   * the sweep would do, and both run in serialized transactions, so neither trips the other.
+   * Any failure rolls the whole request back.
+   */
+  purge(principal: RequestPrincipal, contentId: string, refs: readonly FigureVersionRef[]): FigurePurgeResult {
+    const owner = principal.userId;
+    return this.options.repository.withTransaction((scope) => {
+      ownedContent(scope, owner, contentId);
+      const result: FigurePurgeResult = { purgedIds: [], liveIds: [], changedIds: [], missingIds: [] };
+      for (const ref of refs) {
+        const figure = scope.figures.get(owner, ref.id);
+        if (figure === undefined || figure.contentId !== contentId) {
+          result.missingIds.push(ref.id);
+        } else if (figure.deletedAt === undefined) {
+          result.liveIds.push(ref.id);
+        } else if (figure.version !== ref.version) {
+          result.changedIds.push(ref.id);
+        } else if (scope.figures.purgeDeletedFigure(owner, contentId, ref.id, ref.version)) {
+          scope.search.syncFigure(owner, contentId, ref.id);
+          result.purgedIds.push(ref.id);
+        } else {
+          // The delete re-checks every condition; inside this transaction it cannot disagree
+          // with the read above, but if it ever did, nothing was removed.
+          result.missingIds.push(ref.id);
+        }
+      }
+      return result;
     });
   }
 

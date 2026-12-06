@@ -57,6 +57,34 @@ describe("figure repository", () => {
     expect(db.prepare("SELECT count(*) AS n FROM content_figure_image").get()).toEqual({ n: 0 });
   });
 
+  it("purges one deleted figure only for its owner and Content, at its version, with its image", () => {
+    insertRow(db, "content", { id: "c2", user_id: "alice", source_kind: "local", processing_status: "succeeded", created_at: T0, updated_at: T0 });
+    run((scope) => {
+      scope.figures.insert(figure("f1", { version: 2, deletedAt: T0 + 5 }), new Uint8Array([1]));
+      scope.figures.insert(figure("live"), new Uint8Array([2]));
+      scope.figures.insert(figure("other", { contentId: "c2", deletedAt: T0 + 5 }), new Uint8Array([3]));
+    });
+    const imageRows = () => (db.prepare("SELECT count(*) AS n FROM content_figure_image").get() as { n: number }).n;
+    expect(imageRows()).toBe(3);
+    // Each condition alone keeps the row: another user, another Content, a stale version, a live figure, an unknown id.
+    expect(run((scope) => scope.figures.purgeDeletedFigure("bob", "c1", "f1", 2))).toBe(false);
+    expect(run((scope) => scope.figures.purgeDeletedFigure("alice", "c2", "f1", 2))).toBe(false);
+    expect(run((scope) => scope.figures.purgeDeletedFigure("alice", "c1", "f1", 1))).toBe(false);
+    expect(run((scope) => scope.figures.purgeDeletedFigure("alice", "c1", "live", 1))).toBe(false);
+    expect(run((scope) => scope.figures.purgeDeletedFigure("alice", "c1", "nope", 1))).toBe(false);
+    expect(run((scope) => scope.figures.purgeDeletedFigure("alice", "c1", "other", 1))).toBe(false);
+    expect(imageRows()).toBe(3);
+    expect(run((scope) => scope.figures.purgeDeletedFigure("alice", "c1", "f1", 2))).toBe(true);
+    expect(run((scope) => scope.figures.get("alice", "f1"))).toBeUndefined();
+    expect(run((scope) => scope.figures.getImage("alice", "f1"))).toBeUndefined();
+    expect(imageRows()).toBe(2);
+    // Gone already: a second purge and the expiry sweep both find nothing.
+    expect(run((scope) => scope.figures.purgeDeletedFigure("alice", "c1", "f1", 2))).toBe(false);
+    expect(run((scope) => scope.figures.purgeDeletedFigure("alice", "c2", "other", 1))).toBe(true);
+    expect(run((scope) => scope.figures.purgeDeleted(T0 + 1000, 10))).toEqual([]);
+    expect(run((scope) => scope.figures.get("alice", "live"))).toBeDefined();
+  });
+
   it("refuses to rewrite an image", () => {
     run((scope) => scope.figures.insert(figure("f1"), new Uint8Array([1])));
     expect(() => db.prepare("UPDATE content_figure_image SET bytes = x'02'").run()).toThrow(/immutable/);

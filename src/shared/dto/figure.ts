@@ -138,3 +138,41 @@ export const figureDownloadRequestSchema = z
   })
   .strict();
 export type FigureDownloadRequest = z.infer<typeof figureDownloadRequestSchema>;
+
+/** A figure as the user confirmed it: its id and the version they saw. */
+export const figureVersionRefSchema = z.object({ id: idSchema, version: z.number().int().positive() }).strict();
+export type FigureVersionRef = z.infer<typeof figureVersionRefSchema>;
+
+/** `POST /api/contents/:id/figures/purge`: recently deleted figures to remove for good. */
+export const figurePurgeRequestSchema = z
+  .object({
+    figures: z
+      .array(figureVersionRefSchema)
+      .min(1)
+      .max(FIGURES_PER_CONTENT_MAX)
+      .refine((refs) => uniqueIds(refs.map((ref) => ref.id)), { message: "duplicate figure id" }),
+  })
+  .strict();
+export type FigurePurgeRequest = z.infer<typeof figurePurgeRequestSchema>;
+
+/**
+ * Every requested id lands in exactly one group: `purgedIds` were removed; `liveIds` are not
+ * deleted (restored elsewhere); `changedIds` are deleted but changed since the version sent;
+ * `missingIds` do not exist for this user and Content (never existed, elsewhere, or purged).
+ */
+export const figurePurgeResultSchema = z
+  .object({
+    purgedIds: z.array(idSchema),
+    liveIds: z.array(idSchema),
+    changedIds: z.array(idSchema),
+    missingIds: z.array(idSchema),
+  })
+  .strict();
+export type FigurePurgeResult = z.infer<typeof figurePurgeResultSchema>;
+
+/**
+ * Optional body of `POST /api/figures/:fid/restore`: with `version` the restore only happens
+ * when the figure is still at it (`conflict.figure_changed` otherwise); without, as before.
+ */
+export const figureRestoreRequestSchema = z.object({ version: z.number().int().positive().exactOptional() }).strict();
+export type FigureRestoreRequest = z.infer<typeof figureRestoreRequestSchema>;

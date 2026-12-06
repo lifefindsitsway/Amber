@@ -9,6 +9,9 @@ import {
   figureDtoSchema,
   figureListDtoSchema,
   figurePatchRequestSchema,
+  figurePurgeRequestSchema,
+  figurePurgeResultSchema,
+  figureRestoreRequestSchema,
 } from "../../../shared/dto/figure.ts";
 import type { FigureService, FigureUploadPart } from "../../application/figures.ts";
 import { contentDisposition } from "../../domain/export/filename.ts";
@@ -81,9 +84,17 @@ export function registerFigureRoutes(app: FastifyInstance, deps: { figures: Figu
     return sendValidated(reply, 200, figureDtoSchema, figures.delete(principalOf(request), fid));
   });
 
+  // The body is optional: a restore without one (no content type at all) works as it always did.
   app.post("/api/figures/:fid/restore", async (request, reply) => {
     const { fid } = parseInput(figureParamsSchema, request.params, "params");
-    return sendValidated(reply, 200, figureDtoSchema, figures.restore(principalOf(request), fid));
+    const body = parseInput(figureRestoreRequestSchema, request.body ?? {}, "body");
+    return sendValidated(reply, 200, figureDtoSchema, figures.restore(principalOf(request), fid, body.version));
+  });
+
+  app.post("/api/contents/:id/figures/purge", async (request, reply) => {
+    const { id } = parseInput(idParamsSchema, request.params, "params");
+    const body = parseInput(figurePurgeRequestSchema, request.body, "body");
+    return sendValidated(reply, 200, figurePurgeResultSchema, figures.purge(principalOf(request), id, body.figures));
   });
 
   // The converted file as an attachment. Everything that can be refused (including the size

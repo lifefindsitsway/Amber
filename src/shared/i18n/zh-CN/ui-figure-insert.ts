@@ -15,6 +15,8 @@ export const figureInsert = {
     downloadHint: "选择图片保存到本机",
     /** Said under 「下载图片」, which is off then. */
     downloadEmpty: "还没有插图",
+    /** The last entry of 「最近删除」: a dialog to restore or remove several at once. */
+    manageRecent: "管理最近删除",
     recent: "最近删除（{{count}}）",
     /** Said under 「最近删除（0）」, which is off then. */
     recentEmpty: "没有最近删除的插图",

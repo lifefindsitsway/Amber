@@ -1149,6 +1149,12 @@ export interface FigureRepository {
   getImage(ownerUserId: string, figureId: string): Uint8Array | undefined;
   /** Removes figures deleted before `before` with their images; returns the removed ids by owner and Content. */
   purgeDeleted(before: number, limit: number): Array<{ userId: string; contentId: string; figureId: string }>;
+  /**
+   * Removes one figure for good, with its image, only while it belongs to the owner and this
+   * Content, is deleted and is still at `expectedVersion`; all of that is checked by the one
+   * delete itself. True when it was removed. The caller updates the search entry.
+   */
+  purgeDeletedFigure(ownerUserId: string, contentId: string, figureId: string, expectedVersion: number): boolean;
 }
 
 /** A cover image to store: WebP bytes already normalized, with their dimensions and digest. */

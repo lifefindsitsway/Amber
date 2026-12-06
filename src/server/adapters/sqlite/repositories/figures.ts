@@ -81,6 +81,10 @@ export function sqliteFigureRepository(db: SqliteConnection): FigureRepository {
   );
   const due = db.prepare("SELECT id, user_id, content_id FROM content_figure WHERE deleted_at IS NOT NULL AND deleted_at < ? ORDER BY deleted_at, id LIMIT ?");
   const remove = db.prepare("DELETE FROM content_figure WHERE id = ?");
+  // The image row goes with it through the foreign key's ON DELETE CASCADE.
+  const purgeOne = db.prepare(
+    "DELETE FROM content_figure WHERE id = ? AND user_id = ? AND content_id = ? AND deleted_at IS NOT NULL AND version = ?",
+  );
 
   const get = (owner: string, id: string): ContentFigure | undefined => {
     const row = select.get(id, owner) as FigureRow | undefined;
@@ -187,6 +191,9 @@ export function sqliteFigureRepository(db: SqliteConnection): FigureRepository {
         remove.run(row.id);
       }
       return rows.map((row) => ({ userId: row.user_id, contentId: row.content_id, figureId: row.id }));
+    },
+    purgeDeletedFigure(owner, contentId, id, expectedVersion) {
+      return purgeOne.run(id, owner, contentId, expectedVersion).changes === 1;
     },
   };
 }

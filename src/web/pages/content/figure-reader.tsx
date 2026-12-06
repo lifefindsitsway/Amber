@@ -10,7 +10,7 @@ import { placementForGap, type FigureLayout } from "../../../shared/figure-place
 import { useApi } from "../../api/context.tsx";
 import { usePlayerController } from "../../player/player-controller.tsx";
 import type { Paragraph } from "./content-data.ts";
-import { useFigureActions, useFigures, rememberFigureWidth, type FigureChangeResult } from "./figure-data.ts";
+import { restorableTombstones, useFigureActions, useFigures, rememberFigureWidth, type FigureChangeResult } from "./figure-data.ts";
 import { useRegisterReaderFigures, type ReaderFigureApi } from "./figure-context.ts";
 import { rememberedDownloadFormat, useFigureDownloader } from "./figure-download.ts";
 import { FIGURE_GRIP_ATTRIBUTE, FIGURE_ID_ATTRIBUTE, type FigureMove, type FigureMoves, type FigureRowController } from "./figure-row.tsx";
@@ -223,15 +223,23 @@ export function useReaderFigureRows(input: {
   const reveal = useRef<{ figureId: string; since: number; fromLink: boolean; pulse: boolean } | undefined>(undefined);
   const previousPlaced = useRef<{ revisionId: string; figures: ReadonlyMap<string, ReaderFigure> }>({ revisionId, figures: new Map() });
 
+  // A figure deleted here and then removed for good (from 「管理最近删除」, here or in another
+  // window) can no longer be brought back: its 「已删除 · 撤销」 goes once the list lacks it.
+  const figureList = figures.data;
+  const restorable = useMemo(() => restorableTombstones(tombstones, figureList), [tombstones, figureList]);
+  useEffect(() => {
+    if (restorable !== tombstones) setTombstones(restorable);
+  }, [restorable, tombstones]);
+
   // Live figures with the changes still on their way to the server, and those deleted here.
   const shown = useMemo(() => {
     const live = (items ?? []).map((dto) => {
       return readerFigure(withOverride(dto, overrides.get(dto.id)));
     });
     const liveIds = new Set(live.map((figure) => figure.id));
-    for (const dto of tombstones.values()) if (!liveIds.has(dto.id)) live.push(readerFigure(dto, true));
+    for (const dto of restorable.values()) if (!liveIds.has(dto.id)) live.push(readerFigure(dto, true));
     return live;
-  }, [items, overrides, tombstones]);
+  }, [items, overrides, restorable]);
 
   // Anchors on another revision are mapped to this one by the same-sentence rule; until the
   // answer is in, the figure waits rather than appearing by time and then jumping.

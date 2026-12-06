@@ -158,6 +158,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
   { method: "DELETE", path: "/figures/:fid", modes: BOTH },
   { method: "POST", path: "/figures/:fid/restore", modes: BOTH },
   { method: "POST", path: "/contents/:id/figures/download", modes: BOTH },
+  { method: "POST", path: "/contents/:id/figures/purge", modes: BOTH },
   { method: "GET", path: "/figures/:fid/image", modes: BOTH },
   // danmaku
   { method: "GET", path: "/contents/:id/danmaku", modes: BOTH },

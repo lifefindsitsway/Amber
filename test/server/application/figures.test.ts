@@ -494,3 +494,158 @@ describe("FigureService rules", () => {
     h.repository.withTransaction((scope) => expect(scope.figures.get(LOCAL.userId, id)).toMatchObject({ version: 1 }));
   });
 });
+
+describe("FigureService purge", () => {
+  const figureRows = (h: Harness) =>
+    (h.db.prepare("SELECT revision_id AS figureId, text FROM search_index WHERE kind = 'figure' ORDER BY revision_id").all() as Array<{ figureId: string; text: string }>);
+  const imageCount = (h: Harness) => (h.db.prepare("SELECT count(*) AS n FROM content_figure_image").get() as { n: number }).n;
+
+  it("sorts every id into exactly one of purged, live, changed and missing, removing only the purged", async () => {
+    const { h, contentId, clock, figures } = setup();
+    const otherContent = createLocalContent(h);
+    const bobContent = createLocalContent(h, BOB.userId);
+    const gone = seedFigure(h, contentId, { version: 2, deletedAt: clock.now - DAY_MS });
+    const live = seedFigure(h, contentId);
+    const changedOne = seedFigure(h, contentId, { version: 4, deletedAt: clock.now - DAY_MS });
+    const elsewhere = seedFigure(h, otherContent, { version: 2, deletedAt: clock.now - DAY_MS });
+    const bobs = seedFigure(h, bobContent, { userId: BOB.userId, version: 2, deletedAt: clock.now - DAY_MS });
+    const before = imageCount(h);
+    const refs = [
+      { id: gone.id, version: 2 },
+      { id: live.id, version: 1 },
+      { id: changedOne.id, version: 3 },
+      { id: elsewhere.id, version: 2 },
+      { id: bobs.id, version: 2 },
+      { id: "01NOSUCHFIGURE", version: 1 },
+    ];
+    const result = figures.purge(LOCAL, contentId, refs);
+    expect(result).toEqual({ purgedIds: [gone.id], liveIds: [live.id], changedIds: [changedOne.id], missingIds: [elsewhere.id, bobs.id, "01NOSUCHFIGURE"] });
+    const all = [...result.purgedIds, ...result.liveIds, ...result.changedIds, ...result.missingIds];
+    expect(new Set(all).size).toBe(all.length);
+    expect(new Set(all)).toEqual(new Set(refs.map((ref) => ref.id)));
+    expect(imageCount(h)).toBe(before - 1);
+    h.repository.withTransaction((scope) => {
+      expect(scope.figures.get(LOCAL.userId, gone.id)).toBeUndefined();
+      expect(scope.figures.get(LOCAL.userId, live.id)).toBeDefined();
+      expect(scope.figures.get(LOCAL.userId, changedOne.id)).toBeDefined();
+      expect(scope.figures.get(LOCAL.userId, elsewhere.id)).toBeDefined();
+      expect(scope.figures.get(BOB.userId, bobs.id)).toBeDefined();
+    });
+    // An already purged figure answers like one that never existed.
+    expect(figures.purge(LOCAL, contentId, [{ id: gone.id, version: 2 }])).toEqual({ purgedIds: [], liveIds: [], changedIds: [], missingIds: [gone.id] });
+    expect((await failure(() => figures.restore(LOCAL, gone.id))).code).toBe("not_found.figure_purged");
+  });
+
+  it("answers not_found for another user's or a trashed Content, touching nothing", async () => {
+    const { h, contentId, clock, figures } = setup();
+    const deleted = seedFigure(h, contentId, { version: 2, deletedAt: clock.now - DAY_MS });
+    expect((await failure(() => figures.purge(BOB, contentId, [{ id: deleted.id, version: 2 }]))).code).toBe("not_found");
+    h.repository.withTransaction((scope) => scope.contents.trash(LOCAL.userId, contentId, clock.now));
+    expect((await failure(() => figures.purge(LOCAL, contentId, [{ id: deleted.id, version: 2 }]))).code).toBe("not_found");
+    h.repository.withTransaction((scope) => expect(scope.figures.get(LOCAL.userId, deleted.id)).toBeDefined());
+  });
+
+  it("removes the purged figure's search entry in the same transaction, and rolls everything back on failure", () => {
+    const { h, contentId, clock, figures } = setup();
+    const first = seedFigure(h, contentId, { caption: "第一张的备注", version: 2 });
+    const second = seedFigure(h, contentId, { caption: "第二张的备注", version: 2 });
+    h.repository.withTransaction((scope) => {
+      for (const figure of [first, second]) scope.search.syncFigure(LOCAL.userId, contentId, figure.id);
+      // Deleted without touching the index, so only the purge itself can take the entries out.
+      for (const figure of [first, second]) h.db.prepare("UPDATE content_figure SET deleted_at = ? WHERE id = ?").run(clock.now - DAY_MS, figure.id);
+    });
+    expect(figureRows(h).map((row) => row.figureId).sort()).toEqual([first.id, second.id].sort());
+
+    // The search update fails for the second figure: the first one's purge is undone too.
+    let syncs = 0;
+    const failing: typeof h.repository = new Proxy(h.repository, {
+      get(target, property, receiver) {
+        if (property !== "withTransaction") return Reflect.get(target, property, receiver) as unknown;
+        return (work: Parameters<typeof target.withTransaction>[0]) =>
+          target.withTransaction((scope) =>
+            work(
+              new Proxy(scope, {
+                get(inner, name, innerReceiver) {
+                  const value = Reflect.get(inner, name, innerReceiver) as unknown;
+                  if (name !== "search") return value;
+                  return new Proxy(value as object, {
+                    get(search, method, searchReceiver) {
+                      if (method !== "syncFigure") return Reflect.get(search, method, searchReceiver) as unknown;
+                      return (...args: [string, string, string]) => {
+                        syncs += 1;
+                        if (syncs === 2) throw new Error("index write failed");
+                        inner.search.syncFigure(...args);
+                      };
+                    },
+                  });
+                },
+              }),
+            ),
+          );
+      },
+    });
+    const broken = new FigureService({ repository: failing, ingest: realIngest(), media: h.media, files: h.media.data, now: () => clock.now, newId: h.newId });
+    expect(() => broken.purge(LOCAL, contentId, [{ id: first.id, version: 2 }, { id: second.id, version: 2 }])).toThrow("index write failed");
+    h.repository.withTransaction((scope) => {
+      expect(scope.figures.get(LOCAL.userId, first.id)).toBeDefined();
+      expect(scope.figures.get(LOCAL.userId, second.id)).toBeDefined();
+    });
+    expect(figureRows(h)).toHaveLength(2);
+
+    expect(figures.purge(LOCAL, contentId, [{ id: first.id, version: 2 }, { id: second.id, version: 2 }]).purgedIds).toEqual([first.id, second.id]);
+    expect(figureRows(h)).toEqual([]);
+  });
+
+  it("purges a figure deleted any time before, past retention included, and never trips the expiry sweep", () => {
+    const { h, contentId, clock, figures } = setup();
+    const retention = FIGURE_DELETED_RETENTION_DAYS * DAY_MS;
+    // Restorable for one more millisecond; restorable no longer; long expired.
+    const lastMoment = seedFigure(h, contentId, { version: 2, deletedAt: clock.now - retention + 1 });
+    const boundary = seedFigure(h, contentId, { version: 2, deletedAt: clock.now - retention });
+    const expired = seedFigure(h, contentId, { version: 2, deletedAt: clock.now - retention - DAY_MS });
+    expect(figures.list(LOCAL, contentId).recentlyDeleted.map((figure) => figure.id)).toEqual([lastMoment.id]);
+    expect(figures.purge(LOCAL, contentId, [{ id: lastMoment.id, version: 2 }, { id: boundary.id, version: 2 }])).toEqual({
+      purgedIds: [lastMoment.id, boundary.id],
+      liveIds: [],
+      changedIds: [],
+      missingIds: [],
+    });
+    // The sweep takes what is left; a purge after it finds the figure missing.
+    expect(figures.purgeExpired()).toBe(1);
+    expect(figures.purge(LOCAL, contentId, [{ id: expired.id, version: 2 }]).missingIds).toEqual([expired.id]);
+    expect(figures.purgeExpired()).toBe(0);
+  });
+
+  it("frees the purged figure's place under the per-Content cap", async () => {
+    const { h, contentId, clock, figures } = setup();
+    for (let index = 0; index < FIGURES_PER_CONTENT_MAX - 1; index += 1) seedFigure(h, contentId);
+    const deleted = seedFigure(h, contentId, { version: 2, deletedAt: clock.now - DAY_MS });
+    const png = readFileSync(patternPng(samples, 16, 16));
+    expect((await failure(figures.upload(LOCAL, contentId, uploadParts(png), signal()))).code).toBe("invalid_request.figure_limit");
+    expect(figures.purge(LOCAL, contentId, [{ id: deleted.id, version: 2 }]).purgedIds).toEqual([deleted.id]);
+    expect((await figures.upload(LOCAL, contentId, uploadParts(png), signal())).id).toBeTruthy();
+  });
+});
+
+describe("FigureService restore with a version", () => {
+  it("restores only at the version given; without one it behaves as before", async () => {
+    const { h, contentId, clock, figures } = setup();
+    const id = seedFigure(h, contentId).id;
+    figures.delete(LOCAL, id);
+    expect(await failure(() => figures.restore(LOCAL, id, 1))).toEqual({ code: "conflict.figure_changed", details: { currentVersion: 2 } });
+    h.repository.withTransaction((scope) => expect(scope.figures.get(LOCAL.userId, id)?.deletedAt).toBeDefined());
+    const restored = figures.restore(LOCAL, id, 2);
+    expect(restored).toMatchObject({ version: 3 });
+    expect(restored.deletedAt).toBeUndefined();
+    // Restored elsewhere already: the version moved on, so a versioned restore is told so...
+    expect(await failure(() => figures.restore(LOCAL, id, 2))).toEqual({ code: "conflict.figure_changed", details: { currentVersion: 3 } });
+    // ...while one without a version, or at the current one, gets the live figure back unchanged.
+    expect(figures.restore(LOCAL, id)).toEqual(restored);
+    expect(figures.restore(LOCAL, id, 3)).toEqual(restored);
+
+    figures.delete(LOCAL, id);
+    clock.now += FIGURE_DELETED_RETENTION_DAYS * DAY_MS;
+    expect((await failure(() => figures.restore(LOCAL, id, 4))).code).toBe("not_found.figure_purged");
+    expect((await failure(() => figures.restore(BOB, id, 4))).code).toBe("not_found.figure_purged");
+  });
+});

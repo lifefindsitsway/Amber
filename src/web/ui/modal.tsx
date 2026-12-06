@@ -1,6 +1,6 @@
 import { Dialog } from "radix-ui";
 import { X } from "lucide-react";
-import { useId, useRef, type ReactNode } from "react";
+import { useId, useRef, type ReactNode, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import { FOCUS_RING } from "./button.tsx";
 import { keepOpenForContextMenu } from "./context-menu.tsx";
@@ -43,6 +43,9 @@ function menuOpener(element: HTMLElement): HTMLElement {
   return current;
 }
 
+/** Elements a fallback focus may land on, in document order. */
+const FOCUSABLE = ["button:not([disabled])", "[href]", "input:not([disabled])", "select:not([disabled])", "textarea:not([disabled])", '[tabindex]:not([tabindex="-1"])'].join(",");
+
 export function Modal(props: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -58,24 +61,43 @@ export function Modal(props: {
   wide?: boolean;
   size?: ModalSize;
   testId?: string;
+  /** What takes focus as the dialog opens (e.g. 「取消」 of an irreversible step); by default the first focusable element. */
+  initialFocus?: RefObject<HTMLElement | null>;
 }) {
   const { t } = useTranslation();
   const opener = useRef<HTMLElement | null>(null);
+  // The dialog the opener sits in, when this one was opened from inside another.
+  const openerDialog = useRef<HTMLElement | null>(null);
   const descriptionId = useId();
   const size: ModalSize = props.size ?? (props.wide === true ? "wide" : "md");
   const sectioned = props.footer !== undefined;
   const contentProps = {
     onPointerDownOutside: keepOpenForContextMenu,
-    onOpenAutoFocus: () => {
+    onOpenAutoFocus: (event: Event) => {
       // Runs before focus moves into the dialog, so this is still the opener.
       opener.current = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? menuOpener(document.activeElement) : null;
+      openerDialog.current = opener.current?.closest<HTMLElement>('[role="dialog"]') ?? null;
+      const first = props.initialFocus?.current;
+      if (first !== null && first !== undefined) {
+        event.preventDefault();
+        first.focus({ preventScroll: true });
+      }
     },
     onCloseAutoFocus: (event: Event) => {
       const target = opener.current;
+      const outer = openerDialog.current;
       opener.current = null;
+      openerDialog.current = null;
       if (target !== null && target.isConnected) {
         event.preventDefault();
         target.focus({ preventScroll: true });
+        if (document.activeElement === target) return;
+      }
+      // The opener is gone or disabled now (the confirmed action emptied a list inside the
+      // outer dialog): focus stays in that dialog instead of falling to the page.
+      if (outer !== null && outer.isConnected) {
+        event.preventDefault();
+        outer.querySelector<HTMLElement>(FOCUSABLE)?.focus({ preventScroll: true });
       }
     },
     ...(props.testId === undefined ? {} : { "data-testid": props.testId }),

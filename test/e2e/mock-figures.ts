@@ -8,11 +8,15 @@ import {
   figureDtoSchema,
   figureListDtoSchema,
   figurePatchRequestSchema,
+  figurePurgeRequestSchema,
+  figurePurgeResultSchema,
+  figureRestoreRequestSchema,
   figureUploadMetaSchema,
   type FigureCaptureRequest,
   type FigureDownloadRequest,
   type FigureDto,
   type FigurePlacement,
+  type FigurePurgeRequest,
   type FigureUploadMeta,
 } from "../../src/shared/dto/figure.ts";
 import { errorResponseSchema } from "../../src/shared/errors.ts";
@@ -54,6 +58,12 @@ export interface MockFigures {
   patches: Array<{ figureId: string; body: unknown }>;
   deletions: string[];
   restorations: string[];
+  /** Bodies of the restore requests (`undefined` when none was sent), by figure. */
+  restoreBodies: Array<{ figureId: string; body: unknown }>;
+  /** Bodies of the purge requests that reached the server. */
+  purges: FigurePurgeRequest[];
+  /** Holds every purge's answer until released, so a test can watch the confirmation locked meanwhile. */
+  holdPurges: Promise<void> | undefined;
   /** Bodies of the download requests that reached the server. */
   downloads: FigureDownloadRequest[];
   /** Holds every download's answer until released, so a test can watch it being prepared and cancel it. */
@@ -90,6 +100,9 @@ export function mockFigures(page: Page): MockFigures {
       patches: [],
       deletions: [],
       restorations: [],
+      restoreBodies: [],
+      purges: [],
+      holdPurges: undefined,
       downloads: [],
       holdDownloads: undefined,
       imageRequests: [],
@@ -195,8 +208,8 @@ export async function handleFigures(route: Route, request: Request, url: URL): P
   }
   const create = /^\/api\/contents\/([^/]+)\/figures\/(capture|upload)$/.exec(path);
   if (create !== null && method === "POST") return createFigure(route, request, create[1] as string, create[2] as "capture" | "upload");
-  const batch = /^\/api\/contents\/([^/]+)\/figures\/download$/.exec(path);
-  if (batch !== null && method === "POST") return downloadFigures(route, request, batch[1] as string);
+  const batch = /^\/api\/contents\/([^/]+)\/figures\/(download|purge)$/.exec(path);
+  if (batch !== null && method === "POST") return batch[2] === "download" ? downloadFigures(route, request, batch[1] as string) : purgeFigures(route, request, batch[1] as string);
   const one = /^\/api\/figures\/([^/]+)(\/image|\/restore)?$/.exec(path);
   if (one === null) return false;
   const state = mockFigures(request.frame().page());
@@ -214,6 +227,12 @@ export async function handleFigures(route: Route, request: Request, url: URL): P
     return true;
   }
   if (one[2] === "/restore" && method === "POST") {
+    const raw = request.postData() === null ? undefined : (request.postDataJSON() as unknown);
+    state.restoreBodies.push({ figureId, body: raw });
+    const body = raw === undefined ? {} : figureRestoreRequestSchema.parse(raw);
+    if (body.version !== undefined && body.version !== stored.dto.version) {
+      return json(errorBody("conflict.figure_changed", "conflict", "这张插图已在别处修改，已显示最新内容", { currentVersion: stored.dto.version }), 409);
+    }
     state.restorations.push(figureId);
     const { deletedAt: _gone, ...rest } = stored.dto;
     stored.dto = figureDtoSchema.parse({ ...rest, updatedAt: now() });
@@ -362,6 +381,27 @@ async function downloadFigures(route: Route, request: Request, contentId: string
     },
     body: single ? (body.format === "png" ? PNG_FILE : JPEG_FILE) : ZIP_FILE,
   });
+}
+
+/** `POST /contents/:id/figures/purge`, as the server answers it: every id in exactly one group, the purged ones gone. */
+async function purgeFigures(route: Route, request: Request, contentId: string): Promise<boolean> {
+  const state = mockFigures(request.frame().page());
+  const body = figurePurgeRequestSchema.parse(request.postDataJSON());
+  state.purges.push(body);
+  if (state.holdPurges !== undefined) await state.holdPurges;
+  const result = { purgedIds: [] as string[], liveIds: [] as string[], changedIds: [] as string[], missingIds: [] as string[] };
+  for (const ref of body.figures) {
+    const stored = state.figures.get(ref.id);
+    if (stored === undefined || stored.dto.contentId !== contentId) result.missingIds.push(ref.id);
+    else if (stored.dto.deletedAt === undefined) result.liveIds.push(ref.id);
+    else if (stored.dto.version !== ref.version) result.changedIds.push(ref.id);
+    else {
+      state.figures.delete(ref.id);
+      result.purgedIds.push(ref.id);
+    }
+  }
+  await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(figurePurgeResultSchema.parse(result)) }).catch(() => undefined);
+  return true;
 }
 
 /** Deletes a figure as another window would; a deletion there does not change its version. */

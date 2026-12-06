@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { FIGURE_UPLOAD_MAX_BYTES, FIGURE_WIDTH_DEFAULT, FIGURES_PER_CONTENT_MAX } from "../../../../src/shared/defaults.ts";
-import { figureDtoSchema, figureListDtoSchema } from "../../../../src/shared/dto/figure.ts";
+import { figureDtoSchema, figureListDtoSchema, figurePurgeResultSchema } from "../../../../src/shared/dto/figure.ts";
 import { FfmpegMediaIngest } from "../../../../src/server/adapters/media-ingest/ffmpeg-media-ingest.ts";
 import { NodeProcessRunner } from "../../../../src/server/adapters/process-runner/node-process-runner.ts";
 import { registerFigureRoutes } from "../../../../src/server/api/routes/figures.ts";
@@ -249,5 +249,65 @@ describe("figure download over a real connection", () => {
     const left = () => (existsSync(scratch) ? readdirSync(scratch) : []);
     for (let attempt = 0; attempt < 400 && (!aborted || left().length > 0); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
     expect([aborted, left()]).toEqual([true, []]);
+  });
+});
+
+describe("figure purge and versioned restore routes", () => {
+  it("purges what was confirmed and reports every id in one group", async () => {
+    const { h, app, contentId } = await setup();
+    const gone = seedFigure(h, contentId, { deletedAt: Date.now() - 1000, version: 2 });
+    const live = seedFigure(h, contentId);
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/contents/${contentId}/figures/purge`,
+      headers: auth,
+      payload: { figures: [{ id: gone.id, version: 2 }, { id: live.id, version: 1 }, { id: "01NOSUCHFIGURE", version: 1 }] },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(figurePurgeResultSchema.parse(response.json())).toEqual({ purgedIds: [gone.id], liveIds: [live.id], changedIds: [], missingIds: ["01NOSUCHFIGURE"] });
+    expect((await app.inject({ method: "GET", url: `/api/figures/${gone.id}/image`, headers: auth })).statusCode).toBe(404);
+  });
+
+  it("refuses bad purge bodies, and another user's Content with not_found", async () => {
+    const { h, app, contentId } = await setup();
+    const gone = seedFigure(h, contentId, { deletedAt: Date.now() - 1000, version: 2 });
+    for (const payload of [
+      undefined,
+      { figures: [] },
+      { figures: [{ id: gone.id, version: 2 }, { id: gone.id, version: 1 }] },
+      { figures: ids(FIGURES_PER_CONTENT_MAX + 1).map((id) => ({ id, version: 1 })) },
+      { figures: [{ id: gone.id }] },
+      { figures: [{ id: gone.id, version: 0 }] },
+      { figures: [gone.id] },
+    ]) {
+      const response = await app.inject({ method: "POST", url: `/api/contents/${contentId}/figures/purge`, headers: auth, ...(payload === undefined ? {} : { payload }) });
+      expect([String(JSON.stringify(payload)).slice(0, 80), response.statusCode, response.json().error.class]).toEqual([String(JSON.stringify(payload)).slice(0, 80), 400, "invalid_request"]);
+    }
+    const foreign = await app.inject({ method: "POST", url: `/api/contents/${contentId}/figures/purge`, headers: bob, payload: { figures: [{ id: gone.id, version: 2 }] } });
+    expect([foreign.statusCode, foreign.json().error.code]).toEqual([404, "not_found"]);
+    h.repository.withTransaction((scope) => expect(scope.figures.get(LOCAL.userId, gone.id)).toBeDefined());
+  });
+
+  it("restores without a body as before, and with a version only at that version", async () => {
+    const { h, app, contentId } = await setup();
+    const restore = (id: string, payload?: unknown, headers: Record<string, string> = auth) =>
+      app.inject({ method: "POST", url: `/api/figures/${id}/restore`, headers, ...(payload === undefined ? {} : { payload: payload as object }) });
+    const plain = seedFigure(h, contentId, { deletedAt: Date.now() - 1000, version: 2 });
+    // No body and no content type at all, like the existing client sends.
+    const bare = await restore(plain.id);
+    expect([bare.statusCode, bare.json().version, bare.json().deletedAt]).toEqual([200, 3, undefined]);
+    expect((await restore(plain.id)).statusCode).toBe(200);
+
+    const versioned = seedFigure(h, contentId, { deletedAt: Date.now() - 1000, version: 2 });
+    expect((await restore(versioned.id, {})).statusCode).toBe(200);
+    const other = seedFigure(h, contentId, { deletedAt: Date.now() - 1000, version: 2 });
+    const stale = await restore(other.id, { version: 1 });
+    expect([stale.statusCode, stale.json().error]).toEqual([409, expect.objectContaining({ code: "conflict.figure_changed", details: { currentVersion: 2 } })]);
+    for (const payload of [{ version: "2" }, { version: 0 }, { version: 2, extra: 1 }]) {
+      expect([JSON.stringify(payload), (await restore(other.id, payload)).statusCode]).toEqual([JSON.stringify(payload), 400]);
+    }
+    const ok = await restore(other.id, { version: 2 });
+    expect([ok.statusCode, ok.json().version, ok.json().deletedAt]).toEqual([200, 3, undefined]);
+    expect((await restore(other.id, { version: 2 }, bob)).json().error.code).toBe("not_found.figure_purged");
   });
 });

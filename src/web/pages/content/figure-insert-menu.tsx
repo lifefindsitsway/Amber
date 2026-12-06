@@ -1,5 +1,5 @@
 import type { TFunction } from "i18next";
-import { ArchiveRestore, Camera, ChevronDown, ChevronRight, Download, ImagePlus, ImageUp, X } from "lucide-react";
+import { ArchiveRestore, Camera, ChevronDown, ChevronRight, Download, ImagePlus, ImageUp, ListChecks, X } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import { useCallback, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
@@ -32,6 +32,7 @@ import {
 } from "./figure-insert.ts";
 import { FigureDownloadDialog } from "./figure-download-dialog.tsx";
 import { FigureThumbnail } from "./figure-picker.tsx";
+import { RecentlyDeletedDialog } from "./recently-deleted-dialog.tsx";
 
 const ITEM_CLASS = `${MENU_ITEM_CLASS} items-start`;
 /** A sentence under a menu entry (why it is off, what it takes). */
@@ -200,6 +201,7 @@ export function FigureInsertMenu(): ReactNode {
   const inserter = useFigureInserter(contentId);
   const [open, setOpen] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  const [managing, setManaging] = useState(false);
   const frozen = useRef<FrozenInsert>({ target: undefined, frame: undefined });
   const fileInput = useRef<HTMLInputElement>(null);
   const reasonId = useId();
@@ -308,6 +310,11 @@ export function FigureInsertMenu(): ReactNode {
                       </DropdownMenu.Item>
                     );
                   })}
+                  <DropdownMenu.Separator className="my-1 h-px bg-line" />
+                  <DropdownMenu.Item className={`${MENU_ITEM_CLASS} gap-2.5`} onSelect={() => setManaging(true)} data-testid="figure-insert-manage-recent">
+                    <ListChecks size={14} aria-hidden="true" className="shrink-0" />
+                    {t("figureInsert.menu.manageRecent")}
+                  </DropdownMenu.Item>
                 </DropdownMenu.SubContent>
               </DropdownMenu.Portal>
             </DropdownMenu.Sub>
@@ -339,6 +346,7 @@ export function FigureInsertMenu(): ReactNode {
       />
       <InsertStatus contentId={contentId} />
       <FigureDownloadDialog open={downloading} onOpenChange={setDownloading} contentId={contentId} placedIds={placedIds} />
+      <RecentlyDeletedDialog open={managing} onOpenChange={setManaging} contentId={contentId} />
     </span>
   );
 }

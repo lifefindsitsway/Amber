@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { AppError } from "../../shared/errors.ts";
 import { ApiError } from "../api/client.ts";
@@ -9,7 +9,11 @@ import { Modal } from "../ui/modal.tsx";
 /**
  * Explicit confirmation before a destructive or paid action. The action's failure stays
  * in the dialog as an AppError so the user sees why nothing happened. `danger` gives the confirm
- * button the filled destructive look, reserved for this final step.
+ * button the filled destructive look, reserved for this final step. `lockWhileBusy` keeps the
+ * dialog open while the action runs (「取消」, Esc and a click outside do nothing), for an action
+ * that cannot be called back once sent; `initialFocus: "cancel"` puts focus on 「取消」 at first,
+ * so a stray Enter does not confirm an irreversible step. By default either button closes the
+ * dialog at any time and focus goes to the first control.
  */
 export function ConfirmDialog(props: {
   open: boolean;
@@ -20,11 +24,17 @@ export function ConfirmDialog(props: {
   danger?: boolean;
   onConfirm: () => Promise<unknown>;
   renderError?: (error: AppError) => ReactNode;
+  lockWhileBusy?: boolean;
+  initialFocus?: "cancel";
+  testId?: string;
 }) {
   const { t } = useTranslation();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<AppError | undefined>(undefined);
+  const cancelButton = useRef<HTMLButtonElement>(null);
+  const locked = busy && props.lockWhileBusy === true;
   const close = (open: boolean): void => {
+    if (!open && locked) return;
     if (!open) {
       setError(undefined);
     }
@@ -48,10 +58,14 @@ export function ConfirmDialog(props: {
       onOpenChange={close}
       title={props.title}
       {...(props.description === undefined ? {} : { description: props.description })}
+      {...(props.initialFocus === "cancel" ? { initialFocus: cancelButton } : {})}
+      {...(props.testId === undefined ? {} : { testId: props.testId })}
       footer={
         <>
-          <Button onClick={() => close(false)}>{t("common.action.cancel")}</Button>
-          <Button variant={props.danger === true ? "danger-solid" : "primary"} loading={busy} onClick={() => void confirm()}>
+          <Button ref={cancelButton} disabled={locked} onClick={() => close(false)} data-testid="confirm-cancel">
+            {t("common.action.cancel")}
+          </Button>
+          <Button variant={props.danger === true ? "danger-solid" : "primary"} loading={busy} onClick={() => void confirm()} data-testid="confirm-submit">
             {props.confirmLabel ?? t("common.action.confirm")}
           </Button>
         </>

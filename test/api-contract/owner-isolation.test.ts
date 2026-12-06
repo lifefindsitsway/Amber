@@ -334,6 +334,9 @@ const MATRIX: Record<string, Entry> = {
   "POST /api/contents/:id/figures/download": owned((ids) => [
     { method: "POST", url: `/api/contents/${ids.contentId}/figures/download`, payload: { figureIds: [ids.figureId], format: "png" } },
   ]),
+  "POST /api/contents/:id/figures/purge": owned((ids) => [
+    { method: "POST", url: `/api/contents/${ids.contentId}/figures/purge`, payload: { figures: [{ id: ids.figureId, version: 1 }] } },
+  ]),
   "GET /api/figures/:fid/image": owned((ids) => [get(`/api/figures/${ids.figureId}/image`)]),
   "GET /api/contents/:id/danmaku": owned((ids) => [get(`/api/contents/${ids.contentId}/danmaku`)]),
   "POST /api/contents/:id/danmaku/fetch": owned((ids) => [{ method: "POST", url: `/api/contents/${ids.contentId}/danmaku/fetch` }]),

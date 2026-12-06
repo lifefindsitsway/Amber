@@ -232,6 +232,24 @@ describe("FigureInsertMenu", () => {
     expect(api.placedFigureIds).toHaveBeenCalled();
   });
 
+  it("ends 「最近删除」 with 「管理最近删除」, which opens the dialog with nothing selected", async () => {
+    const { api } = steeredApi(targetAfter("s1", 0));
+    show(api, { recentlyDeleted: [figure({ id: "GONE", deletedAt: Date.now() })] });
+    const menu = await openMenu();
+    await within(menu).findByText("最近删除（1）");
+    const recent = within(menu).getByTestId("figure-insert-recent");
+    recent.focus();
+    fireEvent.keyDown(recent, { key: "ArrowRight" });
+    const list = await screen.findByTestId("figure-insert-recent-list");
+    const items = within(list).getAllByRole("menuitem");
+    expect(items.at(-1)?.getAttribute("data-testid")).toBe("figure-insert-manage-recent");
+    expect(items.at(-1)?.textContent).toBe("管理最近删除");
+    fireEvent.click(items.at(-1) as HTMLElement);
+    const dialog = await screen.findByTestId("figure-recent-dialog");
+    await waitFor(() => expect(within(dialog).getAllByTestId("figure-recent-row")).toHaveLength(1));
+    expect(within(dialog).getByTestId("figure-recent-row").getAttribute("data-selected")).toBe("false");
+  });
+
   it("turns inserting off at the cap, saying so", async () => {
     const { api } = steeredApi(targetAfter("s1", 0));
     const full = Array.from({ length: FIGURES_PER_CONTENT_MAX }, () => figure());
