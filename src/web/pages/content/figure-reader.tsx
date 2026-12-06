@@ -12,6 +12,7 @@ import { usePlayerController } from "../../player/player-controller.tsx";
 import type { Paragraph } from "./content-data.ts";
 import { useFigureActions, useFigures, rememberFigureWidth, type FigureChangeResult } from "./figure-data.ts";
 import { useRegisterReaderFigures, type ReaderFigureApi } from "./figure-context.ts";
+import { rememberedDownloadFormat, useFigureDownloader } from "./figure-download.ts";
 import { FIGURE_GRIP_ATTRIBUTE, FIGURE_ID_ATTRIBUTE, type FigureMove, type FigureMoves, type FigureRowController } from "./figure-row.tsx";
 import {
   captureSentence,
@@ -440,6 +441,18 @@ export function useReaderFigureRows(input: {
     [actions, notify, reportFailure, t],
   );
 
+  const downloader = useFigureDownloader(contentId);
+  const download = useCallback(
+    async (figure: FigureDto): Promise<string | undefined> => {
+      notify(figure.id, undefined);
+      const outcome = await downloader.download([figure.id], rememberedDownloadFormat());
+      if (outcome.kind !== "failed") return undefined;
+      notify(figure.id, outcome.message);
+      return outcome.message;
+    },
+    [downloader, notify],
+  );
+
   const clearFilter = input.filter.clear;
   const [revealTick, setRevealTick] = useState(0);
   const revealFigure = useCallback((figureId: string, options: { fromLink?: boolean; pulse?: boolean } = {}) => {
@@ -627,13 +640,14 @@ export function useReaderFigureRows(input: {
       setWidth,
       remove,
       undo,
+      download,
       startDrag,
       holdCaption: (figureId, editing) => hold(figureId, "caption", editing),
       dragging: drag?.figureId,
       highlighted,
       notice: (figureId) => notices.get(figureId),
     }),
-    [contentId, input.speakers, input.gutter, moves, move, player, saveCaption, setWidth, remove, undo, startDrag, hold, drag?.figureId, highlighted, notices],
+    [contentId, input.speakers, input.gutter, moves, move, player, saveCaption, setWidth, remove, undo, download, startDrag, hold, drag?.figureId, highlighted, notices],
   );
 
   // The figure API for the player's capture button, the insert menu and the paste handler.
@@ -663,6 +677,7 @@ export function useReaderFigureRows(input: {
         return targetForTime({ layout: now, paragraphs: whole, revisionId: current.revisionId, atMs });
       },
       revealFigure: (figureId) => revealFigure(figureId),
+      placedFigureIds: () => latest.current.layout.placed.flatMap((entry) => (entry.figure.deleted ? [] : [entry.figure.id])),
     };
   }, [canTakeFigures, contentId, revisionId, revealFigure]);
   useRegisterReaderFigures(api);

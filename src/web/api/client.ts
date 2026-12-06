@@ -166,14 +166,18 @@ export class ApiClient {
 
   /**
    * A POST answered with a file (export): JSON errors throw like any other call; a 2xx body
-   * is returned whole with the name its `Content-Disposition` gives it.
+   * is returned whole with the name its `Content-Disposition` gives it. Without `options` the
+   * body is read as it comes, whatever its type and size (the exports). With them, `signal`
+   * cancels the request and the read, the body must declare a `Content-Type` starting with
+   * `acceptPrefix`, and it is read only up to `maxBytes`, as `bytes` reads.
    */
-  async postFile(path: string, body: unknown): Promise<ExportedFile> {
+  async postFile(path: string, body: unknown, options?: { signal?: AbortSignal; maxBytes?: number; acceptPrefix?: string }): Promise<ExportedFile> {
     const response = await this.fetchOrThrow(this.url(path), {
       method: "POST",
       headers: this.headers({ "content-type": "application/json" }),
       credentials: "same-origin",
       body: JSON.stringify(body),
+      ...(options?.signal === undefined ? {} : { signal: options.signal }),
     });
     if (!response.ok) {
       throw await this.failure(response, true);
@@ -182,7 +186,15 @@ export class ApiClient {
     if (filename === undefined) {
       throw new ApiError(response.status, localError("internal", "file response without a file name"));
     }
-    return { filename, blob: await response.blob() };
+    if (options === undefined) {
+      return { filename, blob: await response.blob() };
+    }
+    const type = response.headers.get("content-type") ?? "";
+    const bytes = await readBounded(response, {
+      ...(options.acceptPrefix === undefined ? {} : { acceptPrefix: options.acceptPrefix }),
+      maxBytes: options.maxBytes ?? Number.POSITIVE_INFINITY,
+    });
+    return { filename, blob: new Blob([bytes], { type: type.split(";")[0]?.trim() ?? "" }) };
   }
 
   /**
@@ -190,9 +202,7 @@ export class ApiClient {
    * error conversion work as for JSON calls. The body must declare a `Content-Type` starting
    * with `acceptPrefix` (default: `accept`, which is what the request sends as its `Accept`
    * header; a caller offering several types sets the prefix to their common family) and stay
-   * within `maxBytes`: a larger `Content-Length` is refused before
-   * reading, and the read stops as soon as the bytes received pass the limit, so a lying or
-   * missing header cannot make the page buffer an unbounded body.
+   * within `maxBytes` (see `readBounded`).
    */
   async bytes(path: string, options: { accept: string; acceptPrefix?: string; maxBytes: number; signal?: AbortSignal }): Promise<ArrayBuffer> {
     const response = await this.fetchOrThrow(this.url(path), {
@@ -204,43 +214,7 @@ export class ApiClient {
     if (!response.ok) {
       throw await this.failure(response, true);
     }
-    const refuse = async (message: string): Promise<never> => {
-      await response.body?.cancel().catch(() => undefined);
-      throw new ApiError(response.status, localError("internal", message));
-    };
-    const type = (response.headers.get("content-type") ?? "").trim().toLowerCase();
-    if (!type.startsWith((options.acceptPrefix ?? options.accept).toLowerCase())) {
-      return refuse("unexpected content type");
-    }
-    const declared = response.headers.get("content-length");
-    if (declared !== null && Number(declared) > options.maxBytes) {
-      return refuse("response too large");
-    }
-    if (response.body === null) {
-      const whole = await response.arrayBuffer();
-      if (whole.byteLength > options.maxBytes) throw new ApiError(response.status, localError("internal", "response too large"));
-      return whole;
-    }
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > options.maxBytes) {
-        await reader.cancel().catch(() => undefined);
-        throw new ApiError(response.status, localError("internal", "response too large"));
-      }
-      chunks.push(value);
-    }
-    const bytes = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      bytes.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    return bytes.buffer;
+    return readBounded(response, { acceptPrefix: options.acceptPrefix ?? options.accept, maxBytes: options.maxBytes });
   }
 
   private async request<T>(method: Method, path: string, schema: z.ZodType<T>, options: RequestOptions): Promise<T> {
@@ -322,6 +296,52 @@ export function filenameOf(header: string | null): string | undefined {
   }
   const safe = name?.replace(/[\\/]/g, "_").trim();
   return safe === undefined || safe === "" ? undefined : safe;
+}
+
+/**
+ * Reads a 2xx body whose `Content-Type` must start with `acceptPrefix` (when given) and which
+ * must stay within `maxBytes`: a larger `Content-Length` is refused before reading, and the
+ * read stops as soon as the bytes received pass the limit, so a lying or missing header cannot
+ * make the page buffer an unbounded body. A refusal cancels the body.
+ */
+async function readBounded(response: Response, options: { acceptPrefix?: string; maxBytes: number }): Promise<ArrayBuffer> {
+  const refuse = async (message: string): Promise<never> => {
+    await response.body?.cancel().catch(() => undefined);
+    throw new ApiError(response.status, localError("internal", message));
+  };
+  const type = (response.headers.get("content-type") ?? "").trim().toLowerCase();
+  if (options.acceptPrefix !== undefined && !type.startsWith(options.acceptPrefix.toLowerCase())) {
+    return refuse("unexpected content type");
+  }
+  const declared = response.headers.get("content-length");
+  if (declared !== null && Number(declared) > options.maxBytes) {
+    return refuse("response too large");
+  }
+  if (response.body === null) {
+    const whole = await response.arrayBuffer();
+    if (whole.byteLength > options.maxBytes) throw new ApiError(response.status, localError("internal", "response too large"));
+    return whole;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > options.maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw new ApiError(response.status, localError("internal", "response too large"));
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes.buffer;
 }
 
 async function errorOf(response: Response): Promise<ApiError> {

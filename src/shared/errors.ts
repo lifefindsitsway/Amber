@@ -370,6 +370,8 @@ export const REFINED_ERROR_CODE_REGISTRY = {
   "conflict.figure_changed": { detailsKeys: ["currentVersion"] },
   // Restoring a deleted figure whose retention has run out.
   "not_found.figure_purged": {},
+  // A figure download whose converted output (one file, or the whole ZIP) exceeds `limit` bytes.
+  "invalid_request.figure_download_too_large": { detailsKeys: ["limit"] },
   // Danmaku asked for a Content whose platform offers none.
   "invalid_request.danmaku_unsupported": {},
   // The Content's danmaku was requested too recently; nothing was sent to the platform.

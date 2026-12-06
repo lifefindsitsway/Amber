@@ -407,6 +407,9 @@ test.describe("the insert menu", () => {
     await expect(page.getByTestId("figure-insert-capture")).toBeFocused();
     await page.keyboard.press("ArrowDown");
     await expect(page.getByTestId("figure-insert-upload")).toBeFocused();
+    // The uploaded figure is live now, so 「下载图片」 below 「上传图片」 is on and takes a step.
+    await page.keyboard.press("ArrowDown");
+    await expect(page.getByTestId("figure-insert-download")).toBeFocused();
     await page.keyboard.press("ArrowDown");
     await expect(page.getByTestId("figure-insert-recent")).toBeFocused();
     await page.keyboard.press("ArrowRight");

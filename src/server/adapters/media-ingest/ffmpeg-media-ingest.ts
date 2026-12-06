@@ -2,10 +2,10 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { open, readFile, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { FIGURE_PIXELS_MAX, FIGURE_PROCESS_TIMEOUT_MS, MEDIA_PROBE_TIMEOUT_MS, MEDIA_SNIFF_BYTES } from "../../../shared/defaults.ts";
+import { FIGURE_JPEG_QSCALE, FIGURE_PIXELS_MAX, FIGURE_PROCESS_TIMEOUT_MS, MEDIA_PROBE_TIMEOUT_MS, MEDIA_SNIFF_BYTES } from "../../../shared/defaults.ts";
 import type { FigureFrameProblem, FigureImageProblem } from "../../../shared/dto/figure.ts";
 import { amberError } from "../../domain/errors.ts";
-import { readImageSize, sniffImageType } from "../../domain/figure-image.ts";
+import { readImageSize, sniffImageType, webpHasAlpha } from "../../domain/figure-image.ts";
 import type { LocalMediaIngest, MediaProbe } from "../../ports/local-media-ingest.ts";
 import type { ProcessResult, ProcessRunner, ProcessSpec } from "../../ports/process-runner.ts";
 import { formatMatchesFamily, sniffContainer, SUPPORTED_FORMATS } from "./container-sniff.ts";
@@ -94,6 +94,35 @@ function webpOutputArgs(options: { maxLongEdge: number; quality: number }): stri
  * (a WebP canvas that understates its frame, a second image appended to the first).
  */
 const FIGURE_INPUT_GUARDS = ["-protocol_whitelist", "file", "-max_pixels", String(FIGURE_PIXELS_MAX)] as const;
+
+/**
+ * Output arguments of a figure download. PNG keeps the stored pixels exactly, with an alpha
+ * channel only when the WebP has one. JPEG has no alpha: the picture is composited over an
+ * opaque white canvas of its own size (so transparent parts come out white and translucent ones
+ * blended with white, instead of the black a bare alpha drop gives), then encoded as full-range
+ * 4:4:4 so the coloured edges of text and UI screenshots keep their sharpness.
+ */
+/**
+ * One still image to exactly the given path: without `-update 1` the image2 muxer reads the
+ * path as a sequence pattern, so a data directory whose name holds `%d` would be rewritten.
+ */
+const SINGLE_IMAGE_OUTPUT = ["-f", "image2", "-update", "1"] as const;
+
+function downloadOutputArgs(format: "png" | "jpeg", hasAlpha: boolean): string[] {
+  if (format === "png") {
+    return ["-pix_fmt", hasAlpha ? "rgba" : "rgb24", "-c:v", "png", ...SINGLE_IMAGE_OUTPUT];
+  }
+  if (!Number.isInteger(FIGURE_JPEG_QSCALE) || FIGURE_JPEG_QSCALE < 1) {
+    throw new TypeError(`invalid JPEG quality ${FIGURE_JPEG_QSCALE}`);
+  }
+  return [
+    // A simple filter graph (one input, one output) on the one mapped stream: a complex graph's
+    // output would be added beside that stream rather than replace it.
+    "-vf", "format=rgba,split[a][b];[a]drawbox=c=white@1:t=fill:replace=1[bg];[bg][b]overlay=format=auto,format=yuvj444p",
+    "-c:v", "mjpeg", "-q:v", String(FIGURE_JPEG_QSCALE),
+    ...SINGLE_IMAGE_OUTPUT,
+  ];
+}
 
 /** Container families that never carry a picture. */
 const AUDIO_ONLY_FAMILIES: ReadonlySet<string> = new Set(["wav", "mp3", "flac"]);
@@ -393,6 +422,62 @@ export class FfmpegMediaIngest implements LocalMediaIngest {
       throw imageError("corrupt", "ffmpeg wrote no readable WebP");
     }
     return written;
+  }
+
+  async convertImage(
+    input: { path: string },
+    output: { path: string },
+    format: "png" | "jpeg",
+    signal: AbortSignal,
+  ): Promise<{ width: number; height: number; bytes: number }> {
+    const failed = (message: string): Error => amberError("internal", message, { code: "internal.tool_failed" });
+    // A stored figure is small (at most the stored-image byte cap) and was written by the
+    // server itself; reading it whole gives the exact size to hold the output against.
+    let source: Buffer;
+    try {
+      source = await readFile(input.path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") throw amberError("media_missing", "input file does not exist");
+      throw error;
+    }
+    const size = sniffImageType(source) === "webp" ? readImageSize(source, "webp", { fileBytes: source.length }) : undefined;
+    if (size === undefined) {
+      throw failed("the stored figure is not a readable WebP");
+    }
+    const result = await this.runFigureTool(
+      [
+        "-nostdin", "-v", "error", "-y",
+        // Any decoding damage stops ffmpeg rather than yielding a partly grey picture.
+        "-xerror", "-err_detect", "explode",
+        ...FIGURE_INPUT_GUARDS,
+        // Named, like for uploads, so the bytes are only ever read as a WebP.
+        "-f", isAnimatedWebp(source) ? "webp_anim" : "webp_pipe",
+        "-i", fileUrl(input.path),
+        "-map", "0:v:0", "-frames:v", "1", "-map_metadata", "-1",
+        ...downloadOutputArgs(format, webpHasAlpha(source)),
+        fileUrl(output.path),
+      ],
+      output.path,
+      signal,
+      () => failed("figure conversion timed out"),
+    );
+    if (result.exitCode !== 0) {
+      await removeQuietly(output.path);
+      throw failed(`ffmpeg exited with ${result.exitCode ?? result.signal}`);
+    }
+    let written: Buffer;
+    try {
+      written = await readFile(output.path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") throw error;
+      written = Buffer.alloc(0);
+    }
+    const writtenSize = sniffImageType(written) === format ? readImageSize(written, format) : undefined;
+    if (writtenSize === undefined || writtenSize.width !== size.width || writtenSize.height !== size.height) {
+      await removeQuietly(output.path);
+      throw failed(`ffmpeg wrote no ${format} of the figure's size`);
+    }
+    return { width: size.width, height: size.height, bytes: written.length };
   }
 
   async clipAudio(

@@ -29,6 +29,11 @@ export interface ReaderFigureApi {
   targetForTime(atMs: number): FigureInsertTarget | undefined;
   /** After a figure was created or restored: scroll it into view (mounting it first) and highlight it briefly. */
   revealFigure(figureId: string): void;
+  /**
+   * The live figures the reading places in the whole text, in reading order, whatever a filter
+   * hides on screen; figures still waiting for a place are not among them.
+   */
+  placedFigureIds(): readonly string[];
 }
 
 /** A tiny store the content page owns, so the player above the reading view can reach it. */

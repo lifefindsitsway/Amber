@@ -3,6 +3,7 @@ import { FIGURE_WIDTH_DEFAULT, FIGURES_PER_CONTENT_MAX } from "../../shared/defa
 import {
   figureUploadMetaSchema,
   type FigureCaptureRequest,
+  type FigureDownloadRequest,
   type FigureDto,
   type FigureListDto,
   type FigurePatchRequest,
@@ -20,6 +21,7 @@ import type { FileStore } from "../ports/file-store.ts";
 import type { LocalMediaIngest } from "../ports/local-media-ingest.ts";
 import type { Logger } from "../ports/logger.ts";
 import type { FigurePatch, Repository, RepositoryScope } from "../ports/repository.ts";
+import { FigureDownloadService, type FigureDownloadFile } from "./figure-download.ts";
 import { figureFrameError, FigureImageProcessor, type FigureImage } from "./figure-images.ts";
 
 /** One part of a figure upload as the route hands it over: the `meta` field, then the `file`. */
@@ -47,6 +49,10 @@ export interface FigureServiceOptions {
    * captures and uploads wait for it (`conflict.starting_up`). Absent means ready.
    */
   backgroundReady?: () => boolean;
+  /** Figure downloads prepared at once; `FIGURE_DOWNLOAD_CONCURRENCY` by default. */
+  downloadConcurrency?: number;
+  /** Largest download sent; `FIGURE_DOWNLOAD_MAX_BYTES` by default. */
+  downloadMaxBytes?: number;
 }
 
 /** Expired deleted figures purged per transaction. */
@@ -114,6 +120,7 @@ export class FigureService {
   private readonly now: () => number;
   private readonly newId: () => string;
   private readonly images: FigureImageProcessor;
+  private readonly downloads: FigureDownloadService;
 
   constructor(options: FigureServiceOptions) {
     this.options = options;
@@ -127,6 +134,18 @@ export class FigureService {
         newId: this.newId,
         ...(options.concurrency === undefined ? {} : { concurrency: options.concurrency }),
       });
+    this.downloads = new FigureDownloadService({
+      repository: options.repository,
+      ingest: options.ingest,
+      images: this.images,
+      files: options.files,
+      newId: this.newId,
+      now: this.now,
+      ...(options.logger === undefined ? {} : { logger: options.logger }),
+      ...(options.backgroundReady === undefined ? {} : { backgroundReady: options.backgroundReady }),
+      ...(options.downloadConcurrency === undefined ? {} : { concurrency: options.downloadConcurrency }),
+      ...(options.downloadMaxBytes === undefined ? {} : { maxBytes: options.downloadMaxBytes }),
+    });
   }
 
   /** Live figures in no particular order, and the restorable deleted ones, newest deletion first. */
@@ -260,6 +279,14 @@ export class FigureService {
       scope.search.syncFigure(owner, restored.contentId, restored.id);
       return figureDto(restored);
     });
+  }
+
+  /**
+   * Live figures of the Content converted to PNG or JPEG for download: the image itself for
+   * one id, a ZIP in request order for several. See `FigureDownloadService`.
+   */
+  download(principal: RequestPrincipal, contentId: string, request: FigureDownloadRequest, signal: AbortSignal): Promise<FigureDownloadFile> {
+    return this.downloads.download(principal, contentId, request, signal);
   }
 
   /** The stored WebP of a live or still restorable figure, with its SHA-256 for the ETag. */

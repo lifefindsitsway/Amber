@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowDownToLine, ArrowUp, Camera, GripVertical, MoreHorizontal, Pencil, Trash2, X } from "lucide-react";
+import { ArrowDown, ArrowDownToLine, ArrowUp, Camera, Download, GripVertical, LoaderCircle, MoreHorizontal, Pencil, Trash2, X } from "lucide-react";
 import type { TFunction } from "i18next";
 import { Dialog, DropdownMenu } from "radix-ui";
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
@@ -83,6 +83,11 @@ export interface FigureRowController {
   setWidth(figure: FigureDto, ratio: number): void;
   remove(figure: FigureDto): void;
   undo(figure: FigureDto): void;
+  /**
+   * Saves the figure as an image in the remembered format. Resolves when done, with the words
+   * of a failure (also shown under the figure), else `undefined`.
+   */
+  download(figure: FigureDto): Promise<string | undefined>;
   /** A caption is being edited (or no longer): its row stays mounted meanwhile, so the draft is not lost to the windowing. */
   holdCaption(figureId: string, editing: boolean): void;
   /** Starts dragging the figure from its move handle; the reader tracks the pointer from here on. */
@@ -377,7 +382,7 @@ function FigureBody(props: { figure: FigureDto }) {
           </div>
         </div>
       )}
-      <FigureZoom open={zoomed} onOpenChange={setZoomed} url={image.state.status === "loaded" ? image.state.url : undefined} figure={figure} />
+      <FigureZoom open={zoomed} onOpenChange={setZoomed} url={image.state.status === "loaded" ? image.state.url : undefined} figure={figure} download={() => controller.download(figure)} />
     </figure>
   );
 }
@@ -405,6 +410,8 @@ function menuEntries(t: TFunction, controller: FigureRowController, figure: Figu
     entries.push({ id: `width-${preset.id}`, label: t(`figures.width.${preset.id}Label`), disabled: current, onSelect: () => controller.setWidth(figure, preset.ratio) });
   }
   entries.push("separator");
+  // Saving a copy changes nothing, so it stays offered when moving is not.
+  entries.push({ id: "download", label: t("figures.menu.download"), icon: <Download size={14} aria-hidden="true" />, onSelect: () => void controller.download(figure) });
   entries.push({ id: "caption", label: figure.caption === undefined ? t("figures.caption.add") : t("figures.caption.edit"), icon: <Pencil size={14} aria-hidden="true" />, onSelect: editCaption });
   entries.push({ id: "delete", label: t("figures.menu.delete"), icon: <Trash2 size={14} aria-hidden="true" />, onSelect: () => controller.remove(figure) });
   return entries;
@@ -628,12 +635,35 @@ function useCaptionEditor(figure: FigureDto): { view: ReactNode; start: () => vo
   };
 }
 
-/** The figure enlarged over the page: the whole image within the window, its caption below; any click or Esc closes it. */
-function FigureZoom(props: { open: boolean; onOpenChange: (open: boolean) => void; url: string | undefined; figure: FigureDto }) {
+/**
+ * The figure enlarged over the page: the whole image within the window, its caption below; any
+ * click or Esc closes it. Beside the close button, a button saves the image (in the remembered
+ * format) without closing the view.
+ */
+function FigureZoom(props: { open: boolean; onOpenChange: (open: boolean) => void; url: string | undefined; figure: FigureDto; download: () => Promise<string | undefined> }) {
   const { t } = useTranslation();
+  const [saving, setSaving] = useState(false);
+  const [failure, setFailure] = useState<string | undefined>(undefined);
+  // The view stays mounted when closed: a result that arrives after closing is not shown the next time it opens.
+  const open = useRef(props.open);
+  open.current = props.open;
   if (props.url === undefined) return null;
+  const download = async (): Promise<void> => {
+    if (saving) return;
+    setSaving(true);
+    setFailure(undefined);
+    const message = await props.download();
+    setSaving(false);
+    if (open.current) setFailure(message);
+  };
   return (
-    <Dialog.Root open={props.open} onOpenChange={props.onOpenChange}>
+    <Dialog.Root
+      open={props.open}
+      onOpenChange={(open) => {
+        if (!open) setFailure(undefined);
+        props.onOpenChange(open);
+      }}
+    >
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-black/80" />
         <Dialog.Content
@@ -645,11 +675,34 @@ function FigureZoom(props: { open: boolean; onOpenChange: (open: boolean) => voi
           <Dialog.Title className="sr-only">{t("figures.zoom.title")}</Dialog.Title>
           <img src={props.url} alt={props.figure.caption ?? t("figures.block.alt")} className="max-h-[85vh] max-w-[92vw] rounded-md object-contain shadow-xl" draggable={false} />
           {props.figure.caption === undefined ? null : <p className="max-w-[92vw] text-center text-sm whitespace-pre-wrap text-white">{props.figure.caption}</p>}
+          {failure === undefined ? null : (
+            <p role="alert" className="max-w-[92vw] rounded bg-surface px-2 py-1 text-center text-sm text-danger" data-testid="figure-zoom-download-error">
+              {failure}
+            </p>
+          )}
           {/* A native title, not a tooltip layer: the button takes focus as the view opens, and a
-              tooltip opened by that focus would take the first Esc instead of the view. */}
+              tooltip opened by that focus would take the first Esc instead of the view. It comes
+              first in the DOM so it is the one focused; the download button sits left of it. */}
           <Dialog.Close className={`absolute top-4 right-4 rounded p-1.5 text-white hover:bg-white/10 ${FOCUS_RING}`} aria-label={t("figures.zoom.close")} title={t("figures.zoom.close")}>
             <X size={18} aria-hidden="true" />
           </Dialog.Close>
+          {/* Also a native title (see the close button), and never disabled while saving: a
+              disabled button drops keyboard focus out of the view. */}
+          <button
+              type="button"
+              className={`absolute top-4 right-14 rounded p-1.5 text-white hover:bg-white/10 aria-disabled:cursor-wait aria-disabled:opacity-70 ${FOCUS_RING}`}
+              aria-label={t("figures.download.action")}
+              title={t("figures.download.action")}
+              aria-disabled={saving}
+              onClick={(event) => {
+                // A click anywhere else closes the view; this one saves the image instead.
+                event.stopPropagation();
+                void download();
+              }}
+              data-testid="figure-zoom-download"
+            >
+              {saving ? <LoaderCircle size={18} className="animate-spin" aria-hidden="true" /> : <Download size={18} aria-hidden="true" />}
+            </button>
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>

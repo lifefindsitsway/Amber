@@ -197,6 +197,15 @@ export class FigureImageProcessor {
     return image;
   }
 
+  /**
+   * Runs `work` holding one decoding slot, in `owner`'s fair turn: image work done elsewhere
+   * (converting figures for download) counts against the same limit as captures and uploads.
+   * Aborting while queued leaves the queue.
+   */
+  async withSlot<T>(owner: string, signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+    return this.inSlot(owner, signal, work);
+  }
+
   private async inJob<T>(work: (job: string) => Promise<T>): Promise<T> {
     const job = `${FIGURE_SCRATCH_DIR}/${this.options.newId()}`;
     try {

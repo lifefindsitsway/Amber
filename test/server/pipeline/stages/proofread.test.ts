@@ -132,6 +132,10 @@ class StubIngest implements LocalMediaIngest {
     throw new Error("not used");
   }
 
+  async convertImage(): Promise<never> {
+    throw new Error("not used");
+  }
+
   async sniffContainer(): Promise<never> {
     throw new Error("not used");
   }

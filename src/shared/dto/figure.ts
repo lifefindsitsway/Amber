@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { FIGURE_CAPTION_MAX_CHARS, FIGURE_WIDTH_MIN_RATIO } from "../defaults.ts";
+import { FIGURE_CAPTION_MAX_CHARS, FIGURE_WIDTH_MIN_RATIO, FIGURES_PER_CONTENT_MAX } from "../defaults.ts";
 
 const idSchema = z.string().min(1).max(64);
 const msSchema = z.number().int().nonnegative();
@@ -120,3 +120,21 @@ export const figurePatchRequestSchema = z
   .strict()
   .refine((body) => body.caption !== undefined || body.widthRatio !== undefined || body.placement !== undefined, { message: "nothing to change" });
 export type FigurePatchRequest = z.infer<typeof figurePatchRequestSchema>;
+
+const uniqueIds = (ids: readonly string[]): boolean => new Set(ids).size === ids.length;
+
+/** Formats a figure can be downloaded as; the stored WebP is converted on the way out. */
+export const FIGURE_DOWNLOAD_FORMATS = ["png", "jpeg"] as const;
+export type FigureDownloadFormat = (typeof FIGURE_DOWNLOAD_FORMATS)[number];
+
+/**
+ * `POST /api/contents/:id/figures/download`: live figures of this Content in reading order. One
+ * id answers the converted image itself; several answer a ZIP whose entries keep this order.
+ */
+export const figureDownloadRequestSchema = z
+  .object({
+    figureIds: z.array(idSchema).min(1).max(FIGURES_PER_CONTENT_MAX).refine(uniqueIds, { message: "duplicate figure id" }),
+    format: z.enum(FIGURE_DOWNLOAD_FORMATS),
+  })
+  .strict();
+export type FigureDownloadRequest = z.infer<typeof figureDownloadRequestSchema>;

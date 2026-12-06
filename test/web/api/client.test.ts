@@ -155,6 +155,81 @@ describe("ApiClient.postFile", () => {
     expect((calls[0]?.headers as Record<string, string>)["x-amber-setup-token"]).toBe("t");
   });
 
+  it("without options reads the whole body whatever its type and size, as exports always did", async () => {
+    const big = "x".repeat(64);
+    vi.stubGlobal("fetch", async () => new Response(big, { status: 200, headers: { "content-type": "text/html", "content-disposition": "attachment; filename=a.md" } }));
+    const file = await new ApiClient({ baseUrl: "" }, "local").postFile("/api/contents/c1/export", {});
+    expect(file.filename).toBe("a.md");
+    expect(await file.blob.text()).toBe(big);
+  });
+
+  it("with options cancels on the signal, checks the type against the prefix and stops reading past the limit", async () => {
+    const disposition = { "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent("讲座 图片.zip")}` };
+    const calls: RequestInit[] = [];
+    let reply = (): Response => new Response(new Uint8Array([1, 2, 3]), { headers: { "content-type": "application/zip", ...disposition } });
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+      calls.push(init);
+      return reply();
+    });
+    const client = new ApiClient({ baseUrl: "" }, "local");
+    const signal = new AbortController().signal;
+    const file = await client.postFile("/api/contents/c1/figures/download", { figureIds: ["a", "b"], format: "png" }, { signal, maxBytes: 8, acceptPrefix: "application/zip" });
+    expect(file.filename).toBe("讲座 图片.zip");
+    expect([...new Uint8Array(await file.blob.arrayBuffer())]).toEqual([1, 2, 3]);
+    expect(file.blob.type).toBe("application/zip");
+    expect(calls[0]?.signal).toBe(signal);
+
+    reply = () => new Response("<html>", { headers: { "content-type": "text/html", ...disposition } });
+    const wrong = await client.postFile("/api/x", {}, { maxBytes: 8, acceptPrefix: "image/" }).catch((error: unknown) => error);
+    expect((wrong as ApiError).error.upstreamMessage).toBe("unexpected content type");
+
+    reply = () => new Response(new Uint8Array(4), { headers: { "content-type": "image/png", "content-length": "9", ...disposition } });
+    const declared = await client.postFile("/api/x", {}, { maxBytes: 8, acceptPrefix: "image/" }).catch((error: unknown) => error);
+    expect((declared as ApiError).error.upstreamMessage).toBe("response too large");
+
+    let pulled = 0;
+    reply = () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            pulled += 1;
+            controller.enqueue(new Uint8Array(5));
+          },
+        }),
+        { headers: { "content-type": "image/jpeg", ...disposition } },
+      );
+    const streamed = await client.postFile("/api/x", {}, { maxBytes: 8, acceptPrefix: "image/" }).catch((error: unknown) => error);
+    expect((streamed as ApiError).error.upstreamMessage).toBe("response too large");
+    expect(pulled).toBeLessThanOrEqual(3);
+  });
+
+  it("with a signal, cancelling the request rejects with the abort and nothing else", async () => {
+    vi.stubGlobal("fetch", (_url: string, init: RequestInit) => new Promise<Response>((_resolve, reject) => init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")))));
+    const abort = new AbortController();
+    const pending = new ApiClient({ baseUrl: "" }, "local").postFile("/api/x", {}, { signal: abort.signal, maxBytes: 8, acceptPrefix: "image/" }).catch((error: unknown) => error);
+    abort.abort();
+    const failure = await pending;
+    expect(failure).toBeInstanceOf(DOMException);
+    expect((failure as DOMException).name).toBe("AbortError");
+  });
+
+  it("with a signal, cancelling while the body is read stops the read", async () => {
+    const abort = new AbortController();
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array(2));
+          init.signal?.addEventListener("abort", () => controller.error(new DOMException("aborted", "AbortError")));
+        },
+      });
+      return new Response(body, { headers: { "content-type": "image/png", "content-disposition": "attachment; filename=a.png" } });
+    });
+    const pending = new ApiClient({ baseUrl: "" }, "local").postFile("/api/x", {}, { signal: abort.signal, maxBytes: 8, acceptPrefix: "image/" }).catch((error: unknown) => error);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    abort.abort();
+    expect(((await pending) as DOMException).name).toBe("AbortError");
+  });
+
   it("uploads multipart bodies without overriding the browser's content type", async () => {
     const calls = stubFetch(202, { ok: true });
     const form = new FormData();

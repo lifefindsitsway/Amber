@@ -38,13 +38,14 @@ export function figure(overrides: Partial<FigureDto> = {}): FigureDto {
 
 /** A figure API whose places the test changes between calls, as playback and scrolling would. */
 export function steeredApi(initial: FigureInsertTarget) {
-  const state = { target: initial };
+  const state: { target: FigureInsertTarget | undefined; placed: string[] } = { target: initial, placed: [] };
   const api = {
     contentId: "c1",
     revisionId: "r1",
     captureTarget: vi.fn((): FigureInsertTarget | undefined => state.target),
     targetForTime: vi.fn((atMs: number): FigureInsertTarget | undefined => targetAfter(`t${atMs}`, atMs)),
     revealFigure: vi.fn((_figureId: string) => undefined),
+    placedFigureIds: vi.fn((): readonly string[] => state.placed),
   } satisfies ReaderFigureApi;
   return { api, state };
 }

@@ -164,11 +164,12 @@ export async function loadFigureImage(client: ApiClient, figureId: string, signa
  * Whether an element is in or near the visible part of its scrolling list (the reader's scroller,
  * not the window: the list scrolls inside the page, so only it says what is about to be seen).
  * Short transcripts mount every row, so being mounted alone does not mean an image is near.
+ * Outside the reader, `root` names the list that scrolls (a dialog's body); `null` waits for it.
  */
-export function useNearView(element: Element | null): boolean {
+export function useNearView(element: Element | null, root?: Element | null): boolean {
   const [near, setNear] = useState(false);
   useEffect(() => {
-    if (element === null) return undefined;
+    if (element === null || root === null) return undefined;
     if (typeof IntersectionObserver === "undefined") {
       setNear(true);
       return undefined;
@@ -178,21 +179,27 @@ export function useNearView(element: Element | null): boolean {
         const entry = entries.at(-1);
         if (entry !== undefined) setNear(entry.isIntersecting);
       },
-      { root: element.closest(`.${READER_SCROLLER_CLASS}`), rootMargin: PRELOAD_MARGIN },
+      { root: root ?? element.closest(`.${READER_SCROLLER_CLASS}`), rootMargin: PRELOAD_MARGIN },
     );
     observer.observe(element);
     return () => observer.disconnect();
-  }, [element]);
+  }, [element, root]);
   return near;
 }
 
 /**
  * The image of a figure, loaded while `element` (the figure's frame) is near the visible part
- * of the list and released when it leaves or unmounts. `retry` loads a failed image again.
+ * of the list (`root`, see `useNearView`) and released when it leaves or unmounts. `retry`
+ * loads a failed image again.
  */
-export function useFigureImage(figure: { id: string; image: { sha256: string } }, element: Element | null, cache: FigureImageCache = sharedCache): { state: FigureImageState; retry: () => void } {
+export function useFigureImage(
+  figure: { id: string; image: { sha256: string } },
+  element: Element | null,
+  cache: FigureImageCache = sharedCache,
+  root?: Element | null,
+): { state: FigureImageState; retry: () => void } {
   const client = useApi();
-  const near = useNearView(element);
+  const near = useNearView(element, root);
   const key = figure.image.sha256;
   const id = figure.id;
   useEffect(() => {

@@ -164,6 +164,23 @@ export function readImageSize(bytes: Uint8Array, type: ImageType, options: { fil
   return size === undefined || size.width <= 0 || size.height <= 0 ? undefined : size;
 }
 
+/** The alpha bit in both places `webpHasAlpha` reads: the VP8X flags and the VP8L header's fourth size byte. */
+const WEBP_ALPHA_FLAG = 0x10;
+
+/**
+ * Whether a WebP's header says it carries alpha: the VP8X alpha flag of an extended file, the
+ * `alpha_is_used` bit of a lone lossless bitstream. A lone lossy bitstream never has alpha.
+ */
+export function webpHasAlpha(bytes: Uint8Array): boolean {
+  if (bytes.length < 21) return false;
+  const first = fourcc(bytes, 12);
+  // The VP8X flags byte is the first of its payload.
+  if (first === "VP8X") return (byte(bytes, 20) & WEBP_ALPHA_FLAG) !== 0;
+  // VP8L payload: signature byte, then 14 + 14 bits of size; the next bit is `alpha_is_used`.
+  if (first === "VP8L") return bytes.length > 24 && (byte(bytes, 24) & WEBP_ALPHA_FLAG) !== 0;
+  return false;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Structural whitelists for carried images
 

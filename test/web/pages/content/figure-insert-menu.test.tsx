@@ -208,6 +208,30 @@ describe("FigureInsertMenu", () => {
     expect(recent.getAttribute("aria-disabled")).toBe("true");
   });
 
+  it("offers 「下载图片」 below 「上传图片」, off with the reason while there is no figure", async () => {
+    const { api } = steeredApi(targetAfter("s1", 0));
+    show(api, { recentlyDeleted: [figure({ id: "OLD", deletedAt: 1 })] });
+    const menu = await openMenu();
+    const entries = within(menu).getAllByRole("menuitem").map((item) => item.getAttribute("data-testid"));
+    expect(entries.indexOf("figure-insert-download")).toBe(entries.indexOf("figure-insert-upload") + 1);
+    const download = within(menu).getByTestId("figure-insert-download");
+    await waitFor(() => expect(download.textContent).toBe("下载图片还没有插图"));
+    expect(download.getAttribute("aria-disabled")).toBe("true");
+  });
+
+  it("opens the download dialog in reading order from 「下载图片」", async () => {
+    const { api, state } = steeredApi(targetAfter("s1", 0));
+    state.placed = ["SECOND", "FIRST"];
+    show(api, { items: [figure({ id: "FIRST" }), figure({ id: "SECOND" })] });
+    const menu = await openMenu();
+    const download = within(menu).getByTestId("figure-insert-download");
+    await waitFor(() => expect(download.textContent).toBe("下载图片选择图片保存到本机"));
+    fireEvent.click(download);
+    const dialog = await screen.findByTestId("figure-download-dialog");
+    await waitFor(() => expect(within(dialog).getAllByTestId("figure-picker-card").map((card) => card.getAttribute("data-figure-id"))).toEqual(["SECOND", "FIRST"]));
+    expect(api.placedFigureIds).toHaveBeenCalled();
+  });
+
   it("turns inserting off at the cap, saying so", async () => {
     const { api } = steeredApi(targetAfter("s1", 0));
     const full = Array.from({ length: FIGURES_PER_CONTENT_MAX }, () => figure());

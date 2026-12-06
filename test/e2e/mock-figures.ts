@@ -4,11 +4,13 @@ import type { BrowserContext, Page, Request, Route } from "@playwright/test";
 import { FIGURE_UPLOAD_MAX_BYTES, FIGURES_PER_CONTENT_MAX } from "../../src/shared/defaults.ts";
 import {
   figureCaptureRequestSchema,
+  figureDownloadRequestSchema,
   figureDtoSchema,
   figureListDtoSchema,
   figurePatchRequestSchema,
   figureUploadMetaSchema,
   type FigureCaptureRequest,
+  type FigureDownloadRequest,
   type FigureDto,
   type FigurePlacement,
   type FigureUploadMeta,
@@ -52,6 +54,10 @@ export interface MockFigures {
   patches: Array<{ figureId: string; body: unknown }>;
   deletions: string[];
   restorations: string[];
+  /** Bodies of the download requests that reached the server. */
+  downloads: FigureDownloadRequest[];
+  /** Holds every download's answer until released, so a test can watch it being prepared and cancel it. */
+  holdDownloads: Promise<void> | undefined;
   /** Image requests by figure id. */
   imageRequests: string[];
   /** Answers the next PATCH with a server error. */
@@ -84,6 +90,8 @@ export function mockFigures(page: Page): MockFigures {
       patches: [],
       deletions: [],
       restorations: [],
+      downloads: [],
+      holdDownloads: undefined,
       imageRequests: [],
       failNextPatch: false,
       holdImages: undefined,
@@ -187,6 +195,8 @@ export async function handleFigures(route: Route, request: Request, url: URL): P
   }
   const create = /^\/api\/contents\/([^/]+)\/figures\/(capture|upload)$/.exec(path);
   if (create !== null && method === "POST") return createFigure(route, request, create[1] as string, create[2] as "capture" | "upload");
+  const batch = /^\/api\/contents\/([^/]+)\/figures\/download$/.exec(path);
+  if (batch !== null && method === "POST") return downloadFigures(route, request, batch[1] as string);
   const one = /^\/api\/figures\/([^/]+)(\/image|\/restore)?$/.exec(path);
   if (one === null) return false;
   const state = mockFigures(request.frame().page());
@@ -305,4 +315,61 @@ async function createFigure(route: Route, request: Request, contentId: string, k
     state.abortedUploads += 1;
     return true;
   });
+}
+
+/** The PNG signature, then filler: what the mock hands back for an image converted to PNG. */
+const PNG_FILE = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(24)]);
+const JPEG_FILE = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(24)]);
+/** An empty ZIP archive (only the end-of-central-directory record): enough to be a ZIP by its bytes. */
+const ZIP_FILE = Buffer.concat([Buffer.from([0x50, 0x4b, 0x05, 0x06]), Buffer.alloc(18)]);
+
+/** The name a downloaded figure gets, as the server names it: a frame by its time, else its caption's first line, else 「图片」. */
+export function mockFigureFileName(dto: FigureDto): string {
+  if (dto.capturedAtMs !== undefined) {
+    const seconds = Math.floor(dto.capturedAtMs / 1000);
+    return `截图 ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+  }
+  return dto.caption?.split("\n").map((line) => line.trim()).find((line) => line !== "") ?? "图片";
+}
+
+/**
+ * `POST /contents/:id/figures/download`, as the server answers it: every id live and of this
+ * Content or `not_found`; one figure as the image itself, several as a ZIP; the file named in
+ * `Content-Disposition` the way exports name theirs.
+ */
+async function downloadFigures(route: Route, request: Request, contentId: string): Promise<boolean> {
+  const state = mockFigures(request.frame().page());
+  const body = figureDownloadRequestSchema.parse(request.postDataJSON());
+  state.downloads.push(body);
+  if (state.holdDownloads !== undefined) await state.holdDownloads;
+  const figures = body.figureIds.map((id) => state.figures.get(id)?.dto);
+  // A request the page cancelled meanwhile can no longer be answered.
+  const fulfill = (options: Parameters<Route["fulfill"]>[0]) => route.fulfill(options).then(
+    () => true,
+    () => true,
+  );
+  if (figures.some((dto) => dto === undefined || dto.contentId !== contentId || dto.deletedAt !== undefined)) {
+    return fulfill({ status: 404, contentType: "application/json", body: JSON.stringify(errorBody("not_found", "not_found", "")) });
+  }
+  const extension = body.format === "png" ? "png" : "jpg";
+  const single = figures.length === 1;
+  const filename = single ? `本地上传的模拟讲座 ${mockFigureFileName(figures[0] as FigureDto)}.${extension}` : "本地上传的模拟讲座 图片.zip";
+  return fulfill({
+    status: 200,
+    headers: {
+      "content-type": single ? (body.format === "png" ? "image/png" : "image/jpeg") : "application/zip",
+      "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+    },
+    body: single ? (body.format === "png" ? PNG_FILE : JPEG_FILE) : ZIP_FILE,
+  });
+}
+
+/** Deletes a figure as another window would; a deletion there does not change its version. */
+export function deleteFigureElsewhere(page: Page, figureId: string): FigureDto {
+  const state = mockFigures(page);
+  const stored = state.figures.get(figureId);
+  if (stored === undefined) throw new Error(`no figure ${figureId}`);
+  state.clock += 1000;
+  stored.dto = figureDtoSchema.parse({ ...stored.dto, deletedAt: state.clock });
+  return stored.dto;
 }

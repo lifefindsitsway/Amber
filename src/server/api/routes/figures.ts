@@ -1,9 +1,17 @@
 import type { MultipartFile, MultipartValue } from "@fastify/multipart";
+import { Readable } from "node:stream";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { FIGURE_UPLOAD_MAX_BYTES } from "../../../shared/defaults.ts";
-import { figureCaptureRequestSchema, figureDtoSchema, figureListDtoSchema, figurePatchRequestSchema } from "../../../shared/dto/figure.ts";
+import {
+  figureCaptureRequestSchema,
+  figureDownloadRequestSchema,
+  figureDtoSchema,
+  figureListDtoSchema,
+  figurePatchRequestSchema,
+} from "../../../shared/dto/figure.ts";
 import type { FigureService, FigureUploadPart } from "../../application/figures.ts";
+import { contentDisposition } from "../../domain/export/filename.ts";
 import { FileTooLargeError } from "../../ports/file-store.ts";
 import { principalOf } from "../auth.ts";
 import { parseInput, sendValidated } from "../validation.ts";
@@ -78,6 +86,33 @@ export function registerFigureRoutes(app: FastifyInstance, deps: { figures: Figu
     return sendValidated(reply, 200, figureDtoSchema, figures.restore(principalOf(request), fid));
   });
 
+  // The converted file as an attachment. Everything that can be refused (including the size
+  // limit) is settled before the first byte, so a refusal is still a JSON error.
+  app.post("/api/contents/:id/figures/download", async (request, reply) => {
+    const { id } = parseInput(idParamsSchema, request.params, "params");
+    const body = parseInput(figureDownloadRequestSchema, request.body, "body");
+    const signal = abortOnClose(reply);
+    let file;
+    try {
+      file = await figures.download(principalOf(request), id, body, signal);
+    } catch (error) {
+      // The user cancelled (the connection is gone): an ordinary outcome, not a failure to log.
+      if (signal.aborted) {
+        request.log.info({ contentId: id }, "figure_download_cancelled");
+        return reply.code(499).send();
+      }
+      throw error;
+    }
+    return reply
+      .code(200)
+      .header("content-type", file.contentType)
+      .header("content-length", String(file.size))
+      .header("content-disposition", contentDisposition(file.filename))
+      .header("cache-control", "no-store")
+      .header("x-content-type-options", "nosniff")
+      .send(Readable.from(file.body));
+  });
+
   app.get("/api/figures/:fid/image", async (request, reply) => {
     const { fid } = parseInput(figureParamsSchema, request.params, "params");
     const image = figures.image(principalOf(request), fid);
@@ -96,7 +131,8 @@ export function registerFigureRoutes(app: FastifyInstance, deps: { figures: Figu
 }
 
 /**
- * Aborts the image work when the client goes away before the answer. The response's `close`
+ * Aborts the image work when the client goes away before the answer (or, for a download,
+ * before the whole file was sent). The response's `close`
  * is the signal: the request's own `close` already fires once its body has been read, which
  * would cancel every capture and upload in the middle of its work.
  */

@@ -19,6 +19,38 @@ export const figures = {
     title: "插图",
     close: "关闭",
   },
+  /** A figure's name as its downloaded file and the pickers show it. */
+  name: {
+    capture: "截图 {{time}}",
+    image: "图片",
+  },
+  download: {
+    /** The entry in a figure's menu, the zoomed view's button and the insert menu, and the dialog's title. */
+    action: "下载图片",
+    summary: "共 {{total}} 张 · 已选 {{selected}} 张",
+    order: "按原文顺序",
+    format: "格式",
+    png: "PNG",
+    jpeg: "JPG",
+    pngHint: "无损转换，适合文字和截图",
+    jpegHint: "体积更小，透明部分填白色",
+    submit: "下载 {{count}} 张",
+    zip: "打包为 .zip",
+    preparing: "正在准备…",
+    /** After saving: the desktop client wrote the file, the browser handed it to its downloads. */
+    saved: "已保存 {{filename}}",
+    started: "已开始下载 {{filename}}",
+    missing: "有图片已被删除，列表已更新",
+    tooLarge: "所选图片转换后超过 {{size}}，请分批下载",
+    failed: "下载失败，请重试",
+    empty: "还没有插图",
+  },
+  /** Picking figures in a list or grid (downloading, managing the recently deleted). */
+  picker: {
+    selectAll: "全选",
+    select: "选择{{name}}",
+    thumbnailFailed: "缩略图加载失败",
+  },
   caption: {
     label: "插图备注",
     add: "添加备注",
@@ -67,6 +99,7 @@ export const figures = {
   menu: {
     more: "插图操作",
     delete: "删除插图",
+    download: "下载图片",
   },
   deleted: {
     text: "已删除插图",

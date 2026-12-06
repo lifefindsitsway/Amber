@@ -606,6 +606,16 @@ export const FIGURE_DELETED_RETENTION_DAYS = 30;
 export const FIGURE_PROCESS_TIMEOUT_MS = 20000;
 /** Frame captures and image normalizations run at once, across all users. */
 export const FIGURE_PROCESS_CONCURRENCY = 2;
+/** Figure downloads prepared at once across the instance; waiting users take turns. */
+export const FIGURE_DOWNLOAD_CONCURRENCY = 1;
+/**
+ * Cap on what one figure download sends: the file for one image, the whole ZIP archive for
+ * several (1 GiB). Large enough that a full Content's captures go out as PNG in one piece; it
+ * still bounds the file the page or the desktop window holds in memory while saving it.
+ */
+export const FIGURE_DOWNLOAD_MAX_BYTES = 1073741824;
+/** FFmpeg `-q:v` of a figure downloaded as JPEG; smaller is sharper. */
+export const FIGURE_JPEG_QSCALE = 2;
 
 /** Size cap of one danmaku response body as sent (compressed), 8 MiB. */
 export const DANMAKU_RESPONSE_MAX_BYTES = 8388608;

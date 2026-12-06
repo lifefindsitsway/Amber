@@ -1,16 +1,21 @@
 import multipart from "@fastify/multipart";
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
-import { FIGURE_UPLOAD_MAX_BYTES, FIGURES_PER_CONTENT_MAX } from "../../../../src/shared/defaults.ts";
+import { FIGURE_UPLOAD_MAX_BYTES, FIGURE_WIDTH_DEFAULT, FIGURES_PER_CONTENT_MAX } from "../../../../src/shared/defaults.ts";
 import { figureDtoSchema, figureListDtoSchema } from "../../../../src/shared/dto/figure.ts";
 import { FfmpegMediaIngest } from "../../../../src/server/adapters/media-ingest/ffmpeg-media-ingest.ts";
 import { NodeProcessRunner } from "../../../../src/server/adapters/process-runner/node-process-runner.ts";
 import { registerFigureRoutes } from "../../../../src/server/api/routes/figures.ts";
-import { FigureService } from "../../../../src/server/application/figures.ts";
+import { FIGURE_SCRATCH_DIR } from "../../../../src/server/application/figure-images.ts";
+import { FigureService, type FigureServiceOptions } from "../../../../src/server/application/figures.ts";
+import type { ContentFigure } from "../../../../src/server/domain/figure.ts";
+import { readImageSize, sniffImageType } from "../../../../src/server/domain/figure-image.ts";
+import { readZip } from "../../../../src/tooling/zip-reader.ts";
 import { childProcessEnv } from "../../../../src/server/ports/process-runner.ts";
-import { patternPng } from "../../../fixtures/media/figure-images.ts";
+import { ffmpeg, patternPng } from "../../../fixtures/media/figure-images.ts";
 import { multipartBody } from "../../../fixtures/media/multipart.ts";
-import { BOB_TOKEN, createHarness, createLocalContent, LOCAL_TOKEN, type Harness } from "../../../fixtures/pipeline/harness.ts";
+import { BOB_TOKEN, createHarness, createLocalContent, LOCAL, LOCAL_TOKEN, type Harness } from "../../../fixtures/pipeline/harness.ts";
 import { toolsBinDir } from "../../../fixtures/tools.ts";
 import { tempDataDir } from "../../../tools/sqlite.ts";
 
@@ -22,11 +27,15 @@ afterEach(async () => {
 });
 
 let png: Buffer;
+let webp: Buffer;
 beforeAll(() => {
-  png = readFileSync(patternPng(tempDataDir("amber-figure-route-"), 48, 32));
+  const dir = tempDataDir("amber-figure-route-");
+  png = readFileSync(patternPng(dir, 48, 32));
+  ffmpeg(["-f", "lavfi", "-i", "testsrc2=s=24x16", "-frames:v", "1", "-c:v", "libwebp", "-f", "webp", join(dir, "stored.webp")]);
+  webp = readFileSync(join(dir, "stored.webp"));
 });
 
-async function setup() {
+async function setup(options: Partial<Pick<FigureServiceOptions, "backgroundReady" | "downloadMaxBytes" | "ingest">> = {}) {
   const h = createHarness();
   open.push(h);
   const figures = new FigureService({
@@ -35,6 +44,7 @@ async function setup() {
     media: h.media,
     files: h.media.data,
     newId: h.newId,
+    ...options,
   });
   const { app } = await h.app({
     extraRoutes: (instance) => {
@@ -112,5 +122,132 @@ describe("figure routes", () => {
     const response = await app.inject({ method: "POST", url: `/api/contents/${contentId}/figures/upload`, headers: { ...bob, "content-type": body.contentType }, payload: body.stream() });
     expect([response.statusCode, response.json().error.class]).toEqual([404, "not_found"]);
     expect((await app.inject({ method: "GET", url: `/api/contents/${contentId}/figures`, headers: bob })).statusCode).toBe(404);
+  });
+});
+
+/** A stored figure inserted directly, with a real WebP. */
+function seedFigure(h: Harness, contentId: string, overrides: Partial<ContentFigure> = {}): ContentFigure {
+  const figure: ContentFigure = {
+    id: h.newId(),
+    contentId,
+    userId: LOCAL.userId,
+    source: "upload",
+    displayMs: 0,
+    sortKey: 0,
+    widthRatio: FIGURE_WIDTH_DEFAULT,
+    image: { width: 24, height: 16, bytes: webp.length, sha256: "0".repeat(64) },
+    version: 1,
+    createdAt: 1,
+    updatedAt: 1,
+    ...overrides,
+  };
+  h.repository.withTransaction((scope) => scope.figures.insert(figure, new Uint8Array(webp)));
+  return figure;
+}
+
+const ids = (count: number): string[] => Array.from({ length: count }, (_, index) => `01FIGURE${String(index).padStart(4, "0")}`);
+
+describe("figure download route", () => {
+  it("sends one figure as the image itself, with its name, type and length", async () => {
+    const { h, app, contentId } = await setup();
+    h.repository.withTransaction((scope) => scope.contents.setCustomTitle(LOCAL.userId, contentId, "第一讲", 2));
+    const figure = seedFigure(h, contentId, { source: "capture", capturedAtMs: 61_000 });
+    for (const [format, type, extension] of [["png", "image/png", "png"], ["jpeg", "image/jpeg", "jpg"]] as const) {
+      const response = await app.inject({ method: "POST", url: `/api/contents/${contentId}/figures/download`, headers: auth, payload: { figureIds: [figure.id], format } });
+      expect(response.statusCode).toBe(200);
+      expect(response.headers).toMatchObject({
+        "content-type": type,
+        "content-length": String(response.rawPayload.length),
+        "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(`第一讲 截图 01-01.${extension}`)}`,
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+      });
+      expect([sniffImageType(response.rawPayload), readImageSize(response.rawPayload, format)]).toEqual([format, { width: 24, height: 16 }]);
+    }
+  });
+
+  it("sends several figures as a ZIP in request order", async () => {
+    const { h, app, contentId } = await setup();
+    const first = seedFigure(h, contentId, { caption: "后" });
+    const second = seedFigure(h, contentId, { caption: "前" });
+    const response = await app.inject({ method: "POST", url: `/api/contents/${contentId}/figures/download`, headers: auth, payload: { figureIds: [second.id, first.id], format: "png" } });
+    expect(response.statusCode).toBe(200);
+    expect(response.headers).toMatchObject({
+      "content-type": "application/zip",
+      "content-length": String(response.rawPayload.length),
+      "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent("未命名 图片.zip")}`,
+    });
+    expect(readZip(response.rawPayload).map((entry) => entry.name)).toEqual(["001 前.png", "002 后.png"]);
+  });
+
+  it("refuses bad bodies with invalid_request, foreign or missing figures with not_found, an oversized output and an early start", async () => {
+    const { h, app, contentId } = await setup({ downloadMaxBytes: 1 });
+    const figure = seedFigure(h, contentId);
+    const post = (payload: unknown, headers: Record<string, string> = auth, content = contentId) =>
+      app.inject({ method: "POST", url: `/api/contents/${content}/figures/download`, headers, ...(payload === undefined ? {} : { payload: payload as object }) });
+    for (const payload of [
+      undefined,
+      {},
+      { figureIds: [], format: "png" },
+      { figureIds: [figure.id, figure.id], format: "png" },
+      { figureIds: ids(FIGURES_PER_CONTENT_MAX + 1), format: "png" },
+      { figureIds: [figure.id], format: "webp" },
+      { figureIds: [figure.id] },
+      { figureIds: [figure.id], format: "png", extra: true },
+    ]) {
+      const response = await post(payload);
+      expect([JSON.stringify(payload), response.statusCode, response.json().error.class]).toEqual([JSON.stringify(payload), 400, "invalid_request"]);
+    }
+    // The cap itself is allowed: a hundred ids reach the service, which finds them missing.
+    expect((await post({ figureIds: ids(FIGURES_PER_CONTENT_MAX), format: "png" })).statusCode).toBe(404);
+    const deleted = seedFigure(h, contentId, { deletedAt: 5, version: 2 });
+    for (const response of [await post({ figureIds: [figure.id, deleted.id], format: "png" }), await post({ figureIds: [figure.id], format: "png" }, bob), await post({ figureIds: [figure.id], format: "png" }, auth, createLocalContent(h))]) {
+      expect([response.statusCode, response.json().error.code]).toEqual([404, "not_found"]);
+    }
+    const tooLarge = await post({ figureIds: [figure.id], format: "png" });
+    expect([tooLarge.statusCode, tooLarge.json().error]).toEqual([400, expect.objectContaining({ code: "invalid_request.figure_download_too_large", details: { limit: 1 } })]);
+
+    const starting = await setup({ backgroundReady: () => false });
+    const early = seedFigure(starting.h, starting.contentId);
+    const response = await starting.app.inject({ method: "POST", url: `/api/contents/${starting.contentId}/figures/download`, headers: auth, payload: { figureIds: [early.id], format: "png" } });
+    expect([response.statusCode, response.json().error.code]).toEqual([409, "conflict.starting_up"]);
+  });
+});
+
+describe("figure download over a real connection", () => {
+  it("stops the conversion and removes the job when the client goes away", async () => {
+    let aborted = false;
+    let started = false;
+    class HangingIngest extends FfmpegMediaIngest {
+      override async convertImage(_input: { path: string }, _output: { path: string }, _format: "png" | "jpeg", signal: AbortSignal): Promise<never> {
+        started = true;
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => {
+            aborted = true;
+            reject(signal.reason as Error);
+          }, { once: true });
+        });
+      }
+    }
+    const { h, app, contentId } = await setup({ ingest: new HangingIngest({ runner: new NodeProcessRunner(), binDir: toolsBinDir(), env: childProcessEnv(process.env) }) });
+    const figure = seedFigure(h, contentId);
+    await app.listen({ port: 0, host: "127.0.0.1" });
+    const address = app.server.address();
+    if (address === null || typeof address === "string") throw new Error("not listening");
+    const client = new AbortController();
+    const request = fetch(`http://127.0.0.1:${address.port}/api/contents/${contentId}/figures/download`, {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ figureIds: [figure.id], format: "png" }),
+      signal: client.signal,
+    }).catch(() => "gone");
+    for (let attempt = 0; attempt < 400 && !started; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(started).toBe(true);
+    client.abort();
+    expect(await request).toBe("gone");
+    const scratch = join(h.dir, FIGURE_SCRATCH_DIR);
+    const left = () => (existsSync(scratch) ? readdirSync(scratch) : []);
+    for (let attempt = 0; attempt < 400 && (!aborted || left().length > 0); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    expect([aborted, left()]).toEqual([true, []]);
   });
 });

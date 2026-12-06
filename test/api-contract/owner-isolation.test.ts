@@ -331,6 +331,9 @@ const MATRIX: Record<string, Entry> = {
   "PATCH /api/figures/:fid": owned((ids) => [{ method: "PATCH", url: `/api/figures/${ids.figureId}`, payload: { version: 1, caption: "bob" } }]),
   "DELETE /api/figures/:fid": owned((ids) => [{ method: "DELETE", url: `/api/figures/${ids.figureId}` }]),
   "POST /api/figures/:fid/restore": owned((ids) => [{ method: "POST", url: `/api/figures/${ids.figureId}/restore` }]),
+  "POST /api/contents/:id/figures/download": owned((ids) => [
+    { method: "POST", url: `/api/contents/${ids.contentId}/figures/download`, payload: { figureIds: [ids.figureId], format: "png" } },
+  ]),
   "GET /api/figures/:fid/image": owned((ids) => [get(`/api/figures/${ids.figureId}/image`)]),
   "GET /api/contents/:id/danmaku": owned((ids) => [get(`/api/contents/${ids.contentId}/danmaku`)]),
   "POST /api/contents/:id/danmaku/fetch": owned((ids) => [{ method: "POST", url: `/api/contents/${ids.contentId}/danmaku/fetch` }]),

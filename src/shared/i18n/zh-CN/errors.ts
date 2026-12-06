@@ -149,6 +149,7 @@ export const refinedErrors: Readonly<Partial<Record<RefinedErrorCode, string>>> 
   "invalid_request.figure_anchor": "插图所依据的字幕已不存在，请刷新后重试",
   "conflict.figure_changed": "这张插图已在别处修改，已显示最新内容",
   "not_found.figure_purged": "这张插图已超过保留期，无法恢复",
+  "invalid_request.figure_download_too_large": "所选图片转换后超过 {{limit}}，请分批下载",
   "invalid_request.danmaku_unsupported": "这个视频不支持弹幕",
   "rate_limited.danmaku_cooldown": "刚刚更新过弹幕，请稍后再试",
   "invalid_request.pack_selection": "所选资料无法导出，请检查后重试",

@@ -1,5 +1,5 @@
 import { LoaderCircle } from "lucide-react";
-import type { ButtonHTMLAttributes } from "react";
+import type { ButtonHTMLAttributes, Ref } from "react";
 
 /**
  * `primary` submits or confirms the one step of an area (a dialog, a form, an editor, an empty
@@ -60,6 +60,8 @@ export function buttonClass(variant: ButtonVariant = "secondary", size: ButtonSi
 export const FOCUS_RING = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent";
 
 export type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
+  /** Reaches the `<button>` (passed through like any other prop). */
+  ref?: Ref<HTMLButtonElement>;
   variant?: ButtonVariant;
   size?: ButtonSize;
   /**

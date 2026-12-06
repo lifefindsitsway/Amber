@@ -11,6 +11,10 @@ export const figureInsert = {
     capture: "截取当前画面",
     upload: "上传图片",
     uploadFormats: "PNG、JPEG、WebP，不超过 {{size}} MB",
+    download: "下载图片",
+    downloadHint: "选择图片保存到本机",
+    /** Said under 「下载图片」, which is off then. */
+    downloadEmpty: "还没有插图",
     recent: "最近删除（{{count}}）",
     /** Said under 「最近删除（0）」, which is off then. */
     recentEmpty: "没有最近删除的插图",

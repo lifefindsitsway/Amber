@@ -87,6 +87,17 @@ export interface LocalMediaIngest {
     signal: AbortSignal,
   ): Promise<{ width: number; height: number; bytes: number }>;
   /**
+   * Converts a stored figure (`input.path`, a WebP the server wrote itself) for download to
+   * `output.path`. `png` is lossless: RGBA when the WebP carries alpha, else RGB. `jpeg` has no
+   * alpha, so the picture is first laid over white (transparent parts turn white, translucent
+   * ones blend with it), then encoded at `FIGURE_JPEG_QSCALE` without chroma subsampling, since
+   * figures are mostly text and screenshots. Decoded strictly, first frame only, no metadata.
+   * The output must carry the requested signature and the input's exact size; anything else
+   * fails with `internal.tool_failed` and leaves no output. Paths and deadline as for
+   * `captureFrame`.
+   */
+  convertImage(input: { path: string }, output: { path: string }, format: "png" | "jpeg", signal: AbortSignal): Promise<{ width: number; height: number; bytes: number }>;
+  /**
    * The container family of `path` judged from its leading bytes alone (no ffprobe, never the
    * whole file): every MIME type a file of that family may be registered as, or `undefined`
    * when the bytes match no accepted container. A cheap check that a file someone else

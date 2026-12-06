@@ -1,13 +1,13 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import { FIGURE_LONG_EDGE_MAX_PX, FIGURE_PIXELS_MAX, FIGURE_WEBP_QUALITY } from "../../../../src/shared/defaults.ts";
 import { FfmpegMediaIngest } from "../../../../src/server/adapters/media-ingest/ffmpeg-media-ingest.ts";
 import { NodeProcessRunner } from "../../../../src/server/adapters/process-runner/node-process-runner.ts";
 import { isAmberError } from "../../../../src/server/domain/errors.ts";
-import { inspectPackWebp } from "../../../../src/server/domain/figure-image.ts";
+import { inspectPackWebp, readImageSize, sniffImageType, webpHasAlpha } from "../../../../src/server/domain/figure-image.ts";
 import { childProcessEnv } from "../../../../src/server/ports/process-runner.ts";
 import {
   animatedPng,
@@ -411,6 +411,122 @@ describe("FfmpegMediaIngest figures", () => {
     });
   });
 
+  describe("convertImage", () => {
+    let dir: string;
+    beforeAll(() => {
+      dir = tempDataDir("amber-convert-");
+    });
+
+    /** A stored figure as the server makes them: `source` normalized to WebP. */
+    async function stored(source: string, name: string): Promise<string> {
+      const output = join(dir, name);
+      await ingest().normalizeImage({ path: source }, { path: output }, encoding, signal());
+      return output;
+    }
+    /** A PNG drawn by a lavfi graph ending in rgba. */
+    function rgbaPng(name: string, graph: string): string {
+      const path = join(dir, name);
+      ffmpeg(["-f", "lavfi", "-i", graph, "-frames:v", "1", "-c:v", "png", "-f", "image2", path]);
+      return path;
+    }
+    function pixelFormat(path: string): string {
+      const run = spawnSync(toolPath("ffprobe"), ["-v", "error", "-show_entries", "stream=pix_fmt", "-of", "csv=p=0", "-i", `file:${path}`], { encoding: "utf8" });
+      return run.stdout.trim();
+    }
+    async function convert(input: string, format: "png" | "jpeg", name: string) {
+      const output = join(dir, name);
+      const result = await ingest().convertImage({ path: input }, { path: output }, format, signal());
+      const bytes = readFileSync(output);
+      return { output, result, bytes, type: sniffImageType(bytes), size: sniffImageType(bytes) === undefined ? undefined : readImageSize(bytes, sniffImageType(bytes)!) };
+    }
+    const near = (actual: number | undefined, expected: number, tolerance: number): boolean => actual !== undefined && Math.abs(actual - expected) <= tolerance;
+
+    it("writes to exactly the given path even when a directory name looks like a sequence pattern", async () => {
+      const source = await stored(patternPng(dir, 32, 24), "pattern-source.webp");
+      const nested = join(dir, "a%dz");
+      mkdirSync(nested, { recursive: true });
+      for (const format of ["png", "jpeg"] as const) {
+        const output = join(nested, `out.${format}`);
+        const result = await ingest().convertImage({ path: source }, { path: output }, format, signal());
+        expect([result.width, result.height, sniffImageType(readFileSync(output))]).toEqual([32, 24, format]);
+      }
+    });
+
+    it("converts opaque, transparent, translucent, odd-sized, long-edge and very thin figures to PNG and JPEG of the same size", async () => {
+      const cases: Array<{ name: string; webp: string; width: number; height: number; alpha: boolean }> = [
+        { name: "opaque", webp: await stored(patternPng(dir, 64, 48), "opaque.webp"), width: 64, height: 48, alpha: false },
+        { name: "clear", webp: await stored(rgbaPng("clear.png", "color=c=black@0:s=40x30,format=rgba"), "clear.webp"), width: 40, height: 30, alpha: true },
+        { name: "half", webp: await stored(transparentPng(dir), "half.webp"), width: 100, height: 50, alpha: true },
+        { name: "translucent", webp: await stored(rgbaPng("translucent.png", "color=c=red@0.5:s=32x32,format=rgba"), "translucent.webp"), width: 32, height: 32, alpha: true },
+        { name: "odd", webp: await stored(rgbaPng("odd.png", "color=c=blue:s=33x17,format=rgba"), "odd.webp"), width: 33, height: 17, alpha: false },
+        { name: "long", webp: await stored(patternPng(dir, FIGURE_LONG_EDGE_MAX_PX, 1440), "long.webp"), width: FIGURE_LONG_EDGE_MAX_PX, height: 1440, alpha: false },
+        { name: "thin", webp: await stored(patternPng(dir, FIGURE_LONG_EDGE_MAX_PX, 2), "thin.webp"), width: FIGURE_LONG_EDGE_MAX_PX, height: 2, alpha: false },
+      ];
+      for (const sample of cases) {
+        expect(webpHasAlpha(readFileSync(sample.webp)), sample.name).toBe(sample.alpha);
+        const png = await convert(sample.webp, "png", `${sample.name}.png`);
+        expect([sample.name, png.type, png.size, png.result]).toEqual([sample.name, "png", { width: sample.width, height: sample.height }, { width: sample.width, height: sample.height, bytes: png.bytes.length }]);
+        expect([sample.name, pixelFormat(png.output)]).toEqual([sample.name, sample.alpha ? "rgba" : "rgb24"]);
+        const jpeg = await convert(sample.webp, "jpeg", `${sample.name}.jpg`);
+        expect([sample.name, jpeg.type, jpeg.size, jpeg.result]).toEqual([sample.name, "jpeg", { width: sample.width, height: sample.height }, { width: sample.width, height: sample.height, bytes: jpeg.bytes.length }]);
+        // Full-range 4:4:4: no chroma subsampling.
+        expect([sample.name, pixelFormat(jpeg.output)]).toEqual([sample.name, "yuvj444p"]);
+      }
+    });
+
+    it("keeps PNG pixels and alpha exactly as stored", async () => {
+      const webp = await stored(transparentPng(dir), "exact.webp");
+      const png = await convert(webp, "png", "exact.png");
+      expect(decodePixels(png.output, "rgba").equals(decodePixels(webp, "rgba"))).toBe(true);
+    });
+
+    it("lays a JPEG over white: transparent parts turn white, translucent ones blend with it", async () => {
+      const half = await convert(await stored(transparentPng(dir), "white.webp"), "jpeg", "white.jpg");
+      const pixels = decodePixels(half.output, "rgba");
+      const at = (x: number, y: number, width: number) => [...pixels.subarray((y * width + x) * 4, (y * width + x) * 4 + 3)];
+      // Left half was fully transparent: white, not black.
+      expect(at(10, 25, 100).every((value) => value >= 245)).toBe(true);
+      // Right half was opaque red.
+      const red = at(90, 25, 100);
+      expect([near(red[0], 255, 12), near(red[1], 0, 20), near(red[2], 0, 20)]).toEqual([true, true, true]);
+
+      const translucent = await convert(await stored(rgbaPng("blend.png", "color=c=red@0.5:s=32x32,format=rgba"), "blend.webp"), "jpeg", "blend.jpg");
+      const [r, g, b] = decodePixels(translucent.output, "rgba");
+      // Half-transparent red over white is a light red: about (255, 128, 128).
+      expect([near(r, 255, 12), near(g, 128, 24), near(b, 128, 24)]).toEqual([true, true, true]);
+    });
+
+    it("reads a lossless WebP with alpha the same way", async () => {
+      const webp = join(dir, "lossless.webp");
+      ffmpeg(["-f", "lavfi", "-i", "color=c=black:s=20x10,format=rgba,geq=r=0:g=0:b=255:a='if(lt(X,10),0,255)'", "-frames:v", "1", "-c:v", "libwebp", "-lossless", "1", "-f", "webp", webp]);
+      expect(webpHasAlpha(readFileSync(webp))).toBe(true);
+      const png = await convert(webp, "png", "lossless.png");
+      expect([png.size, pixelFormat(png.output)]).toEqual([{ width: 20, height: 10 }, "rgba"]);
+      const jpeg = await convert(webp, "jpeg", "lossless.jpg");
+      const pixels = decodePixels(jpeg.output, "rgba");
+      expect([...pixels.subarray((5 * 20 + 2) * 4, (5 * 20 + 2) * 4 + 3)].every((value) => value >= 245)).toBe(true);
+    });
+
+    it("fails a damaged figure with internal.tool_failed and leaves no output", async () => {
+      const whole = readFileSync(await stored(patternPng(dir, 640, 480), "whole.webp"));
+      // Cut inside the bitstream, with the RIFF size patched so the header still agrees with the file.
+      const cut = Buffer.from(whole.subarray(0, Math.floor(whole.length * 0.6)));
+      cut.writeUInt32LE(cut.length - 8, 4);
+      const damaged = join(dir, "damaged.webp");
+      writeFileSync(damaged, cut);
+      // Plainly truncated: the header disagrees with the file.
+      const truncated = join(dir, "truncated.webp");
+      writeFileSync(truncated, whole.subarray(0, Math.floor(whole.length * 0.6)));
+      const text = join(dir, "text.webp");
+      writeFileSync(text, "not an image\n".repeat(10));
+      for (const [input, format] of [[damaged, "png"], [damaged, "jpeg"], [truncated, "png"], [text, "jpeg"]] as const) {
+        const output = join(dir, `broken.${format}`);
+        expect(await codeOf(ingest().convertImage({ path: input }, { path: output }, format, signal())), `${input} ${format}`).toBe("internal.tool_failed");
+        expect(existsSync(output)).toBe(false);
+      }
+    });
+  });
+
   // A stand-in ffmpeg that writes part of its output, starts a grandchild and hangs, so the
   // test can see the whole tree die and the output go when the deadline passes or the caller aborts.
   describe.skipIf(process.platform === "win32")("deadline and cancellation", () => {
@@ -467,6 +583,32 @@ describe("FfmpegMediaIngest figures", () => {
       });
       expect(alive(await settle(pidFile))).toBe(false);
       expect(existsSync(output)).toBe(false);
+    });
+
+    it("kills a conversion at the deadline as internal.tool_failed, and on abort, removing the output", async () => {
+      const { binDir, pidFile } = hangingTool();
+      const webp = join(binDir, "in.webp");
+      ffmpeg(["-f", "lavfi", "-i", "testsrc2=s=16x16", "-frames:v", "1", "-c:v", "libwebp", "-f", "webp", webp]);
+      const timed = new FfmpegMediaIngest({ runner: new NodeProcessRunner(), binDir, env: {}, figureTimeoutMs: 300 });
+      const output = join(binDir, "out.png");
+      expect(await codeOf(timed.convertImage({ path: webp }, { path: output }, "png", signal()))).toBe("internal.tool_failed");
+      expect(alive(await settle(pidFile))).toBe(false);
+      expect(existsSync(output)).toBe(false);
+
+      const second = hangingTool();
+      const tool = new FfmpegMediaIngest({ runner: new NodeProcessRunner(), binDir: second.binDir, env: {} });
+      const controller = new AbortController();
+      const aborted = join(second.binDir, "out.jpg");
+      const running = tool.convertImage({ path: webp }, { path: aborted }, "jpeg", controller.signal);
+      await started(second.pidFile);
+      controller.abort();
+      const outcome = await running.then(
+        () => "resolved",
+        (error: unknown) => (isAmberError(error) ? error.appError.code : "aborted"),
+      );
+      expect(outcome).toBe("aborted");
+      expect(alive(await settle(second.pidFile))).toBe(false);
+      expect(existsSync(aborted)).toBe(false);
     });
 
     it("kills the process tree and removes the output when the caller aborts", async () => {

@@ -115,4 +115,31 @@ describe("useNearView", () => {
     renderHook(() => useNearView(frame));
     expect(seen[0]?.root).toBe(scroller);
   });
+
+  it("watches against a given list instead (a dialog's body), and waits while that list is not there yet", async () => {
+    const { renderHook } = await import("@testing-library/react");
+    const { useNearView } = await import("../../../../src/web/pages/content/use-figure-image.ts");
+    const seen: Array<IntersectionObserverInit | undefined> = [];
+    class Observer {
+      constructor(_callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        seen.push(options);
+      }
+      observe(): void {}
+      disconnect(): void {}
+    }
+    vi.stubGlobal("IntersectionObserver", Observer);
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    const body = document.createElement("div");
+    const frame = document.createElement("div");
+    body.append(frame);
+    document.body.append(body);
+    onTestFinished(() => body.remove());
+    const { rerender, result } = renderHook((props: { root: Element | null }) => useNearView(frame, props.root), { initialProps: { root: null as Element | null } });
+    expect(seen).toHaveLength(0);
+    expect(result.current).toBe(false);
+    rerender({ root: body });
+    expect(seen[0]?.root).toBe(body);
+  });
 });

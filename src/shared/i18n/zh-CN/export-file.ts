@@ -36,6 +36,18 @@ export const exportFile = {
     copyWithoutFigures: "复制的 Markdown 不含图片",
     saved: "已导出「{{filename}}」",
   },
+  /**
+   * Names of downloaded figures: one image is `<title> <figure name>`, several are
+   * `<title> <zip>` holding `<number> <figure name>` entries. A figure is named by its capture
+   * time, else its caption's first line, else `untitled`. `timeSeparator` stands between the
+   * parts of a capture time in a file name, where an ASCII colon is not allowed on Windows.
+   */
+  figureDownload: {
+    capture: "截图 {{time}}",
+    untitled: "图片",
+    zip: "图片",
+    timeSeparator: "-",
+  },
   /** Titles of the subtitle tracks muxed into an exported video. */
   subtitleTrack: {
     bilingual: "Amber 双语",

@@ -849,8 +849,8 @@ function revisionOf(scope: RepositoryScope, owner: string, content: Content, rev
   return revision;
 }
 
-/** The title, or for a local file still without one its display name. */
-function titleOf(scope: RepositoryScope, owner: string, content: Content): string | undefined {
+/** The title, or for a local file still without one its display name; downloaded figures are named after it too. */
+export function titleOf(scope: RepositoryScope, owner: string, content: Content): string | undefined {
   return displayTitle(content) ?? localNameOf(scope, owner, content);
 }
 

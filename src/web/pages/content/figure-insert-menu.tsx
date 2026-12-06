@@ -1,7 +1,7 @@
 import type { TFunction } from "i18next";
-import { ArchiveRestore, Camera, ChevronDown, ChevronRight, ImageOff, ImagePlus, ImageUp, X } from "lucide-react";
+import { ArchiveRestore, Camera, ChevronDown, ChevronRight, Download, ImagePlus, ImageUp, X } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
-import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { useSearchParams } from "react-router";
 import { FIGURE_DELETED_RETENTION_DAYS } from "../../../shared/defaults.ts";
@@ -30,7 +30,8 @@ import {
   type FigureInsertStatus,
   type FrozenInsert,
 } from "./figure-insert.ts";
-import { useFigureImage } from "./use-figure-image.ts";
+import { FigureDownloadDialog } from "./figure-download-dialog.tsx";
+import { FigureThumbnail } from "./figure-picker.tsx";
 
 const ITEM_CLASS = `${MENU_ITEM_CLASS} items-start`;
 /** A sentence under a menu entry (why it is off, what it takes). */
@@ -40,13 +41,7 @@ const META_CLASS = "block text-xs text-muted";
 const isApple = (): boolean => typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/u.test(navigator.userAgent);
 
 function Thumbnail(props: { figure: FigureDto }) {
-  const [element, setElement] = useState<HTMLSpanElement | null>(null);
-  const image = useFigureImage(props.figure, element);
-  return (
-    <span ref={setElement} aria-hidden="true" className="flex h-9 w-14 shrink-0 items-center justify-center overflow-hidden rounded border border-line bg-sunken text-muted">
-      {image.state.status === "loaded" ? <img src={image.state.url} alt="" className="size-full object-cover" /> : image.state.status === "loading" ? <Spinner size={12} /> : <ImageOff size={14} />}
-    </span>
-  );
+  return <FigureThumbnail figure={props.figure} className="h-9 w-14 shrink-0 rounded border border-line" />;
 }
 
 function figureName(figure: FigureDto, t: TFunction): string {
@@ -204,6 +199,7 @@ export function FigureInsertMenu(): ReactNode {
   const source = useFrameSource(contentId);
   const inserter = useFigureInserter(contentId);
   const [open, setOpen] = useState(false);
+  const [downloading, setDownloading] = useState(false);
   const frozen = useRef<FrozenInsert>({ target: undefined, frame: undefined });
   const fileInput = useRef<HTMLInputElement>(null);
   const reasonId = useId();
@@ -214,6 +210,11 @@ export function FigureInsertMenu(): ReactNode {
   // The entries the limit turns off name it, so it is read with them.
   const limitNote = atLimit ? { "aria-describedby": limitId } : {};
   const deleted = figures.data?.recentlyDeleted ?? [];
+  const live = figures.data?.items.length ?? 0;
+  // Read when the dialog asks, so it gets the reading order of that moment.
+  const latestApi = useRef(api);
+  latestApi.current = api;
+  const placedIds = useCallback(() => latestApi.current?.placedFigureIds(), []);
   const captureReason = source?.kind === "video" ? undefined : source?.kind === "audio" ? t("figureInsert.menu.captureNoPicture") : t("figureInsert.menu.captureNeedsVideo");
 
   const changeOpen = (next: boolean): void => {
@@ -262,6 +263,16 @@ export function FigureInsertMenu(): ReactNode {
                 {limitText}
               </FieldError>
             ) : null}
+            {/* Until the list is read there may well be figures: the entry waits without claiming there are none. */}
+            <DropdownMenu.Item className={ITEM_CLASS} disabled={live === 0} onSelect={() => setDownloading(true)} data-testid="figure-insert-download">
+              <Download size={14} aria-hidden="true" className="mt-0.5 shrink-0" />
+              <span className="min-w-0">
+                {t("figureInsert.menu.download")}
+                <span className={NOTE_CLASS}>
+                  {figures.data === undefined ? t("figureInsert.menu.downloadHint") : live === 0 ? t("figureInsert.menu.downloadEmpty") : t("figureInsert.menu.downloadHint")}
+                </span>
+              </span>
+            </DropdownMenu.Item>
             <DropdownMenu.Separator className="my-1 h-px bg-line" />
             <DropdownMenu.Sub>
               <DropdownMenu.SubTrigger className={`${ITEM_CLASS} data-[state=open]:bg-sunken`} disabled={deleted.length === 0} data-testid="figure-insert-recent">
@@ -327,6 +338,7 @@ export function FigureInsertMenu(): ReactNode {
         data-testid="figure-insert-file"
       />
       <InsertStatus contentId={contentId} />
+      <FigureDownloadDialog open={downloading} onOpenChange={setDownloading} contentId={contentId} placedIds={placedIds} />
     </span>
   );
 }

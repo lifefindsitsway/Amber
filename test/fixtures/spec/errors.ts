@@ -127,6 +127,7 @@ export const EXPECTED_REFINED_CODES = [
   { code: "invalid_request.figure_anchor", detailsKeys: [], retryDisposition: null, action: null },
   { code: "conflict.figure_changed", detailsKeys: ["currentVersion"], retryDisposition: null, action: null },
   { code: "not_found.figure_purged", detailsKeys: [], retryDisposition: null, action: null },
+  { code: "invalid_request.figure_download_too_large", detailsKeys: ["limit"], retryDisposition: null, action: null },
   { code: "invalid_request.danmaku_unsupported", detailsKeys: [], retryDisposition: null, action: null },
   { code: "rate_limited.danmaku_cooldown", detailsKeys: ["retryAfterMs"], retryDisposition: null, action: null },
   { code: "invalid_request.pack_selection", detailsKeys: ["reason", "contentId"], retryDisposition: null, action: null },
