@@ -72,8 +72,11 @@ export function restoreSummary(result: Extract<FigureBatchResult, { kind: "done"
 function summary(t: TFunction, done: string | undefined, left: number, reasons: string[], kind: "Purged" | "Restored"): string | undefined {
   if (left === 0) return done;
   const why = reasons.join(t("figures.recent.reasonSeparator"));
-  if (done === undefined) return t(`figures.recent.not${kind}`, { count: left, reasons: why });
-  return `${done}${t("figures.recent.sentenceSeparator")}${t(`figures.recent.not${kind}Also`, { count: left, reasons: why })}`;
+  const options = { count: left, reasons: why };
+  // Whole keys, so every key the page uses can be found in the source.
+  if (done === undefined) return kind === "Purged" ? t("figures.recent.notPurged", options) : t("figures.recent.notRestored", options);
+  const rest = kind === "Purged" ? t("figures.recent.notPurgedAlso", options) : t("figures.recent.notRestoredAlso", options);
+  return `${done}${t("figures.recent.sentenceSeparator")}${rest}`;
 }
 
 /**
