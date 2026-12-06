@@ -67,6 +67,29 @@ describe("POST /api/contents/import", () => {
     }
   });
 
+  it("takes a transcript source on links: transcription is stored, the default is not, anything else and transcription over an initial subtitle are refused", async () => {
+    const { h, app } = await setup();
+    const post = (payload: object) => app.inject({ method: "POST", url: "/api/contents/import", headers: auth, payload });
+    const transcribed = await post({ items: [{ url: LINK }], settings: { autoProofread: true, transcriptSource: "asr" } });
+    expect(transcribed.statusCode).toBe(202);
+    expect(JSON.parse(taskOf(h, transcribed.json().taskIds[0]).requestJson)).toMatchObject({ transcriptSource: "asr" });
+    const platform = await post({ items: [{ url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" }], settings: { autoProofread: true, transcriptSource: "platform" } });
+    expect(platform.statusCode).toBe(202);
+    expect(JSON.parse(taskOf(h, platform.json().taskIds[0]).requestJson)).not.toHaveProperty("transcriptSource");
+
+    const unknown = await post({ items: [{ url: LINK }], settings: { autoProofread: true, transcriptSource: "subtitle" } });
+    expect(unknown.statusCode).toBe(400);
+    expect(unknown.json().error.class).toBe("invalid_request");
+    const subtitle = { text: "1\n00:00:00,000 --> 00:00:01,000\nhi\n", language: "en" };
+    const tasks = countRows(h.db, "task");
+    const conflicting = await post({ items: [{ url: "https://www.youtube.com/watch?v=aaaaaaaaaaa", initialSubtitle: subtitle }], settings: { autoProofread: true, transcriptSource: "asr" } });
+    expect(conflicting.statusCode).toBe(400);
+    expect(conflicting.json().error).toMatchObject({ class: "invalid_request", code: "invalid_request" });
+    expect(conflicting.json().error.userMessage).toContain("items[0].initialSubtitle");
+    expect(countRows(h.db, "task")).toBe(tasks);
+    expect(countRows(h.db, "transcript_revision")).toBe(0);
+  });
+
   it("refuses an unsupported URL with source_unsupported_url and creates no Task", async () => {
     const { h, app } = await setup();
     const unsupported = await app.inject({ method: "POST", url: "/api/contents/import", headers: auth, payload: { items: [{ url: "https://example.com/watch" }] } });
@@ -652,6 +675,26 @@ describe("POST /api/contents/upload [server] and /api/contents/local-file [clien
     expect(forged.json().error.code).toBe("unauthenticated.file_grant");
     const malformed = await app.inject({ method: "POST", url: "/api/contents/local-file", headers: auth, payload: { path: withAudio.path } });
     expect(malformed.statusCode).toBe(400);
+    // Only a link reaches a platform's subtitles: a local file's settings cannot name a transcript source.
+    const transcriptSource = await app.inject({
+      method: "POST", url: "/api/contents/local-file", headers: auth,
+      payload: { path: withAudio.path, grant: s.grant(withAudio.path), settings: { autoProofread: true, transcriptSource: "asr" }, allowDuplicate: true },
+    });
+    expect(transcriptSource.statusCode).toBe(400);
+    expect(transcriptSource.json().error.class).toBe("invalid_request");
+  });
+
+  it("refuses a transcript source in an upload's settings part", async () => {
+    const s = mediaStack();
+    const { app } = await s.app("server");
+    const body = multipartBody([
+      { name: "settings", data: JSON.stringify({ autoProofread: true, transcriptSource: "asr" }) },
+      { name: "file", filename: "talk.mp4", data: fixture() },
+    ]);
+    const response = await app.inject({ method: "POST", url: "/api/contents/upload", headers: { ...auth, "content-type": body.contentType }, payload: body.stream() });
+    expect(response.statusCode).toBe(400);
+    expect(response.json().error.class).toBe("invalid_request");
+    expect(countRows(s.h.db, "content")).toBe(0);
   });
 });
 

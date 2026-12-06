@@ -2373,3 +2373,200 @@ describe("NewPage library state and collection of a pasted link", () => {
     expect(inspected(calls)).toEqual([{ url: DOUYIN_VIDEO }, { url: DOUYIN_VIDEO }, { url: DOUYIN_VIDEO }]);
   });
 });
+
+describe("NewPage transcript source", () => {
+  const BILIBILI = "https://www.bilibili.com/video/BV1xx411c7mD";
+  const asrProfile = {
+    id: "a1",
+    name: "一号",
+    provider: "dashscope",
+    models: [{ modelId: "fun-asr", available: true }],
+    baseURL: "https://dashscope.aliyuncs.com",
+    credentialStatus: "configured",
+    hasCredential: true,
+    inUse: false,
+    createdAt: 1,
+  };
+  const withAsr = {
+    "GET /api/asr-profiles": { body: { items: [asrProfile] } },
+    "GET /api/settings": { body: { ...SETTINGS, defaultAsrModelRef: { asrProfileId: "a1", modelId: "fun-asr" } } },
+  };
+  const imported = { status: 202, body: { importBatchId: "b1", taskIds: ["t1"], contentIds: ["c1"] } };
+  const source = () => screen.queryByRole("combobox", { name: "字幕来源" });
+  const hint = () => screen.queryByTestId("new-transcript-source-hint")?.textContent ?? null;
+  const openSettings = () => fireEvent.click(screen.getByRole("button", { name: "本次设置" }));
+  /** The labelled fields of the settings grid in document order, which is the order the two-column grid fills its rows in; 「自动校对」 closes it as a row of its own. */
+  const cells = (): string[] => {
+    const grid = screen.getByRole("combobox", { name: "输出语言" }).closest(".grid") as HTMLElement;
+    return [...grid.querySelectorAll(":scope > div > label[for]")].map((label) => label.textContent ?? "");
+  };
+  async function openTab(name: string) {
+    const tab = await screen.findByRole("tab", { name });
+    fireEvent.mouseDown(tab);
+    fireEvent.click(tab);
+  }
+  const posted = (calls: RecordedCalls) => calls.find((call) => call.method === "POST" && call.path === "/api/contents/import")?.body as { settings: Record<string, unknown> } | undefined;
+
+  async function submitLink(calls: RecordedCalls, url = VIDEO): Promise<Record<string, unknown> | undefined> {
+    fireEvent.change(screen.getByTestId("new-url-input"), { target: { value: url } });
+    fireEvent.click(screen.getByTestId("new-submit"));
+    await waitFor(() => expect(posted(calls)).toBeDefined());
+    return posted(calls)?.settings;
+  }
+
+  it("lays the settings out two to a row: language and template, the two models, the collection and the transcript source; one column when narrow", async () => {
+    mockApi({ ...baseRoutes(), ...withAsr });
+    await openPage(page(), { route: "/new" });
+    openSettings();
+    await waitFor(() => expect(screen.queryByRole("combobox", { name: "转录模型" })).toBeTruthy());
+    expect(cells()).toEqual(["输出语言", "总结模板", "AI 模型", "转录模型", "加入合集", "字幕来源"]);
+    const grid = screen.getByRole("combobox", { name: "输出语言" }).closest(".grid") as HTMLElement;
+    expect(grid.className).toContain("grid-cols-1");
+    expect(grid.className).toContain("sm:grid-cols-2");
+    // The new collection's name follows the six cells across the whole row; 「自动校对」 stays last.
+    await chooseOption(screen.getByRole("combobox", { name: "加入合集" }), "新建合集");
+    expect(cells()).toEqual(["输出语言", "总结模板", "AI 模型", "转录模型", "加入合集", "字幕来源", "新合集名称"]);
+    expect(screen.getByLabelText("新合集名称").closest("div")?.className).toContain("sm:col-span-2");
+    expect(grid.lastElementChild?.textContent).toBe("自动校对");
+  });
+
+  it("moves the later cells up when there is no transcription profile", async () => {
+    mockApi({ ...baseRoutes(), "GET /api/asr-profiles": { body: { items: [] } } });
+    await openPage(page(), { route: "/new" });
+    openSettings();
+    await waitFor(() => expect(hint()).not.toBeNull());
+    expect(cells()).toEqual(["输出语言", "总结模板", "AI 模型", "加入合集", "字幕来源"]);
+  });
+
+  it("offers the transcript source on the link tab only, starting at platform subtitles first", async () => {
+    mockApi({ ...baseRoutes({ mode: "server" }), ...withAsr });
+    await openPage(page(), { route: "/new", mode: "server" });
+    openSettings();
+    expect(source()?.textContent).toBe("优先平台字幕");
+    expect(await selectOptionNames(source() as HTMLElement)).toEqual(["优先平台字幕", "语音转写"]);
+    await openTab("导入字幕");
+    await waitFor(() => expect(source()).toBeNull());
+    await openTab("上传本地文件");
+    await waitFor(() => expect(screen.getByRole("tab", { name: "上传本地文件" }).getAttribute("aria-selected")).toBe("true"));
+    expect(source()).toBeNull();
+    expect(screen.queryByTestId("new-transcript-source-hint")).toBeNull();
+  });
+
+  it("explains each choice: platform subtitles first, and transcription with a model chosen", async () => {
+    mockApi({ ...baseRoutes(), ...withAsr });
+    await openPage(page(), { route: "/new" });
+    openSettings();
+    expect(hint()).toBe("没有可用的平台字幕时自动转录");
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "转录模型" }).textContent).toBe("一号 · fun-asr"));
+    await chooseOption(source() as HTMLElement, "语音转写");
+    expect(hint()).toBe("不使用平台字幕，用转录模型转写");
+    expect(source()?.getAttribute("aria-describedby")).toBe(screen.getByTestId("new-transcript-source-hint").id);
+  });
+
+  it("says nothing about transcription while the model list is being read", async () => {
+    mockApi({ ...baseRoutes(), ...withAsr });
+    const answered = globalThis.fetch;
+    vi.stubGlobal("fetch", (input: string, init?: RequestInit) => (String(input) === "/api/asr-profiles" ? new Promise<Response>(() => undefined) : answered(input, init)));
+    await openPage(page(), { route: "/new" });
+    openSettings();
+    await chooseOption(source() as HTMLElement, "语音转写");
+    expect(source()?.textContent).toBe("语音转写");
+    expect(screen.queryByTestId("new-transcript-source-hint")).toBeNull();
+  });
+
+  it("offers to read the model list again when it could not be read", async () => {
+    const { calls } = mockApi({ ...baseRoutes(), "GET /api/asr-profiles": { status: 500, body: { error: { class: "internal", code: "internal", retryDisposition: "never", userMessage: "" } } } });
+    await openPage(page(), { route: "/new" });
+    openSettings();
+    await chooseOption(source() as HTMLElement, "语音转写");
+    await waitFor(() => expect(hint()).toBe("没有读取到转录模型·，重试"));
+    const reads = () => calls.filter((call) => call.path === "/api/asr-profiles").length;
+    const before = reads();
+    fireEvent.click(screen.getByTestId("new-transcript-source-retry"));
+    await waitFor(() => expect(reads()).toBe(before + 1));
+  });
+
+  it("says the Task will wait for a model: linking to the model settings when none is configured, without leaving the page when 「暂不选择」 is chosen", async () => {
+    mockApi({ ...baseRoutes(), "GET /api/asr-profiles": { body: { items: [] } } });
+    await openPage(page(), { route: "/new" });
+    openSettings();
+    await chooseOption(source() as HTMLElement, "语音转写");
+    await waitFor(() => expect(hint()).toBe("未选择转录模型，任务会等待配置·，去配置"));
+    expect(screen.getByTestId("new-transcript-source-configure").getAttribute("href")).toBe("/settings/models");
+    cleanup();
+
+    mockApi({ ...baseRoutes(), ...withAsr });
+    await openPage(page(), { route: "/new" });
+    openSettings();
+    await chooseOption(source() as HTMLElement, "语音转写");
+    await waitFor(() => expect(hint()).toBe("不使用平台字幕，用转录模型转写"));
+    await chooseOption(screen.getByRole("combobox", { name: "转录模型" }), "暂不选择（需要转录时将等待配置）");
+    expect(hint()).toBe("未选择转录模型，任务会等待配置");
+    expect(screen.queryByTestId("new-transcript-source-configure")).toBeNull();
+  });
+
+  it("adds to the recognition line that a link already in the library keeps its transcript, only while transcription is chosen", async () => {
+    mockApi({ ...baseRoutes(), ...withAsr, "POST /api/contents/inspect": { body: { kind: "single", canonicalUrl: BILIBILI, contentId: "c9" } } });
+    await openPage(page(), { route: "/new" });
+    fireEvent.change(screen.getByTestId("new-url-input"), { target: { value: BILIBILI } });
+    await screen.findByTestId("import-check-in-library");
+    expect(screen.getByTestId("link-recognition").textContent).toBe("已在资料库·打开");
+    openSettings();
+    await chooseOption(source() as HTMLElement, "语音转写");
+    expect(screen.getByTestId("link-recognition").textContent).toBe("已在资料库·打开·已有原文的内容会沿用原文，需要时可在内容页「重新转录」");
+    await chooseOption(source() as HTMLElement, "优先平台字幕");
+    expect(screen.queryByTestId("new-transcript-source-in-library")).toBeNull();
+  });
+
+  it("sends nothing for the default and asr when chosen", async () => {
+    const first = mockApi({ ...baseRoutes(), ...withAsr, "POST /api/contents/import": imported });
+    await openPage(page(), { route: "/new" });
+    expect(await submitLink(first.calls)).not.toHaveProperty("transcriptSource");
+    cleanup();
+
+    const second = mockApi({ ...baseRoutes(), ...withAsr, "POST /api/contents/import": imported });
+    await openPage(page(), { route: "/new" });
+    openSettings();
+    await chooseOption(source() as HTMLElement, "语音转写");
+    expect(await submitLink(second.calls)).toMatchObject({ transcriptSource: "asr" });
+  });
+
+  it("does not send the choice from the subtitle tab, whose link brings its own transcript", async () => {
+    const { calls } = mockApi({ ...baseRoutes(), ...withAsr, "POST /api/subtitles/inspect": { body: packagePreview() }, "POST /api/contents/import": imported });
+    await openPage(page(), { route: "/new" });
+    openSettings();
+    await chooseOption(source() as HTMLElement, "语音转写");
+    await openTab("导入字幕");
+    await waitFor(() => expect(source()).toBeNull());
+    fireEvent.change(screen.getByLabelText("音视频链接"), { target: { value: VIDEO } });
+    fireEvent.change(screen.getByTestId("subtitle-file"), { target: { files: [new File(["{}"], "第一讲.ambersub")] } });
+    await screen.findByTestId("subtitle-preview-package");
+    fireEvent.click(screen.getByTestId("new-submit"));
+    await waitFor(() => expect(posted(calls)).toBeDefined());
+    expect(posted(calls)?.settings).not.toHaveProperty("transcriptSource");
+  });
+
+  it("starts at platform subtitles first again each time the page is entered", async () => {
+    mockApi({ ...baseRoutes(), ...withAsr });
+    function Revisitable() {
+      const [shown, setShown] = useState(true);
+      return (
+        <>
+          <button type="button" data-testid="toggle-page" onClick={() => setShown(!shown)} />
+          {shown ? page() : null}
+        </>
+      );
+    }
+    renderApp(<Revisitable />, { route: "/new" });
+    await screen.findByTestId("new-url-input");
+    openSettings();
+    await chooseOption(source() as HTMLElement, "语音转写");
+    fireEvent.click(screen.getByTestId("toggle-page"));
+    await waitFor(() => expect(screen.queryByTestId("new-url-input")).toBeNull());
+    fireEvent.click(screen.getByTestId("toggle-page"));
+    await screen.findByTestId("new-url-input");
+    openSettings();
+    expect(source()?.textContent).toBe("优先平台字幕");
+    expect(hint()).toBe("没有可用的平台字幕时自动转录");
+  });
+});

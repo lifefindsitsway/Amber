@@ -13,12 +13,14 @@ import { lectureTranscripts } from "../../fixtures/transcripts/lecture.ts";
 import {
   configureAsr,
   configureLlm,
+  countingExecutor,
   createHarness,
   createLocalContent,
   createTaskOfKind,
   gate,
   LOCAL,
   LOCAL_TOKEN,
+  platformPipelineExecutors,
   silentLogger,
   stageRunsOf,
   stageStatuses,
@@ -202,6 +204,150 @@ describe("stage graph execution", () => {
     release.open();
     await h.scheduler.whenIdle();
     expect(order).toEqual([first, second]);
+  });
+});
+
+describe("the transcript-source choice on a platform process_content", () => {
+  const BV = "https://www.bilibili.com/video/BV1xx411c7mD";
+  /** Strips the subtitle StageRuns of their condition, as Tasks created before it existed were stored. */
+  const asStoredBeforeTheChoice = (h: Harness, taskId: string): void => {
+    h.db.prepare("UPDATE stage_run SET condition_id = NULL WHERE task_id = ? AND stage = 'subtitle'").run(taskId);
+  };
+  const subtitleRuns = (h: Harness, taskId: string) => stageRunsOf(h, taskId).filter((run) => run.stage === "subtitle");
+  /** Counting subtitle (finding a valid track) and ASR executors in place of the harness's. */
+  const counted = (h: Harness) => {
+    const executors = { subtitle: countingExecutor({ verdict: "valid", reasons: [] }), asr: countingExecutor() };
+    Object.assign(h.executors, executors);
+    return executors;
+  };
+
+  it("skips the subtitle stage without running it and transcribes instead", async () => {
+    const h = harness();
+    const ran = counted(h);
+    const modelRef = configureLlm(h);
+    const asrModelRef = configureAsr(h);
+    const result = await h.importContent.import(LOCAL, { items: [{ url: BV }], settings: { modelRef, asrModelRef, autoProofread: true, transcriptSource: "asr" } });
+    const taskId = result.body.taskIds[0] as string;
+    expect(subtitleRuns(h, taskId)[0]?.condition).toBe("platform_subtitle_preferred");
+    h.scheduler.start();
+    await h.scheduler.whenIdle();
+    expect(stageStatuses(h, taskId)).toEqual({
+      source: "succeeded", subtitle: "skipped", asr: "succeeded", proofread: "succeeded", chapter: "succeeded", summary: "succeeded",
+    });
+    expect(subtitleRuns(h, taskId)[0]?.resultJson).toBeUndefined();
+    expect(ran.subtitle.calls).toBe(0);
+    expect(ran.asr.calls).toBe(1);
+    expect(taskOf(h, taskId).statusProjection).toBe("succeeded");
+  });
+
+  it("waits for a transcription model when none was chosen, and continues once one is given", async () => {
+    const h = harness();
+    const ran = counted(h);
+    const modelRef = configureLlm(h);
+    const result = await h.importContent.import(LOCAL, { items: [{ url: BV }], settings: { modelRef, autoProofread: true, transcriptSource: "asr" } });
+    const taskId = result.body.taskIds[0] as string;
+    h.scheduler.start();
+    await h.scheduler.whenIdle();
+    expect(stageStatuses(h, taskId)).toMatchObject({ source: "succeeded", subtitle: "skipped", asr: "waiting_configuration", proofread: "pending" });
+    expect(ran.subtitle.calls).toBe(0);
+
+    h.tasks.retryStage(LOCAL, taskId, { stage: "asr", asrModelRef: configureAsr(h) });
+    h.scheduler.kick();
+    await h.scheduler.whenIdle();
+    expect(stageStatuses(h, taskId)).toEqual({
+      source: "succeeded", subtitle: "skipped", asr: "succeeded", proofread: "succeeded", chapter: "succeeded", summary: "succeeded",
+    });
+    expect(ran.subtitle.calls).toBe(0);
+  });
+
+  it("runs the subtitle stage as before for the default and for a Task stored before the choice existed", async () => {
+    const h = harness();
+    const ran = counted(h);
+    const modelRef = configureLlm(h);
+    const fresh = await h.importContent.import(LOCAL, { items: [{ url: BV }], settings: { modelRef, autoProofread: true } });
+    const older = await h.importContent.import(LOCAL, { items: [{ url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" }], settings: { modelRef, autoProofread: true } });
+    asStoredBeforeTheChoice(h, older.body.taskIds[0] as string);
+    expect(subtitleRuns(h, older.body.taskIds[0] as string)[0]?.condition).toBeUndefined();
+    h.scheduler.start();
+    await h.scheduler.whenIdle();
+    for (const taskId of [fresh.body.taskIds[0], older.body.taskIds[0]] as string[]) {
+      expect(stageStatuses(h, taskId)).toEqual({
+        source: "succeeded", subtitle: "succeeded", asr: "skipped", proofread: "succeeded", chapter: "succeeded", summary: "succeeded",
+      });
+    }
+    expect(ran.subtitle.calls).toBe(2);
+  });
+
+  it("retries a failed subtitle stage of a Task stored before the choice existed as before, its new attempt without the condition", async () => {
+    const h = harness();
+    const modelRef = configureLlm(h);
+    let failures = 1;
+    const subtitle = h.executors.subtitle as StageExecutor;
+    h.executors.subtitle = {
+      run: async (context) => (failures-- > 0 ? Promise.reject(amberError("paid_content")) : subtitle.run(context)),
+    };
+    const result = await h.importContent.import(LOCAL, { items: [{ url: BV }], settings: { modelRef, autoProofread: true } });
+    const taskId = result.body.taskIds[0] as string;
+    asStoredBeforeTheChoice(h, taskId);
+    h.scheduler.start();
+    await h.scheduler.whenIdle();
+    expect(stageStatuses(h, taskId).subtitle).toBe("failed");
+
+    h.tasks.retryStage(LOCAL, taskId, { stage: "subtitle" });
+    h.scheduler.kick();
+    await h.scheduler.whenIdle();
+    expect(subtitleRuns(h, taskId).map((run) => [run.attempt, run.status, run.condition])).toEqual([
+      [1, "failed", undefined],
+      [2, "succeeded", undefined],
+    ]);
+    expect(stageStatuses(h, taskId)).toMatchObject({ asr: "skipped", summary: "succeeded" });
+  });
+
+  it("waits for configuration and continues as before on a Task stored before the choice existed", async () => {
+    const h = harness();
+    const modelRef = configureLlm(h);
+    h.executors.subtitle = countingExecutor({ verdict: "suspicious", reasons: ["subtitle_incomplete"] });
+    const result = await h.importContent.import(LOCAL, { items: [{ url: BV }], settings: { modelRef, autoProofread: true } });
+    const taskId = result.body.taskIds[0] as string;
+    asStoredBeforeTheChoice(h, taskId);
+    h.scheduler.start();
+    await h.scheduler.whenIdle();
+    expect(stageStatuses(h, taskId)).toMatchObject({ subtitle: "succeeded", asr: "waiting_configuration" });
+
+    h.tasks.retryStage(LOCAL, taskId, { stage: "asr", asrModelRef: configureAsr(h) });
+    h.scheduler.kick();
+    await h.scheduler.whenIdle();
+    expect(stageStatuses(h, taskId)).toMatchObject({ subtitle: "succeeded", asr: "succeeded", summary: "succeeded" });
+  });
+
+  it("resumes an interrupted subtitle stage of a Task stored before the choice existed after a restart", async () => {
+    const started = gate();
+    let hang = true;
+    const subtitle: StageExecutor = {
+      run: async (context) => {
+        if (hang) {
+          started.open();
+          return hangUntilAborted(context.signal);
+        }
+        return { resultJson: { verdict: "valid", reasons: [] } };
+      },
+    };
+    const first = harness({ executors: { ...platformPipelineExecutors(), subtitle } });
+    const modelRef = configureLlm(first);
+    const result = await first.importContent.import(LOCAL, { items: [{ url: BV }], settings: { modelRef, autoProofread: true } });
+    const taskId = result.body.taskIds[0] as string;
+    asStoredBeforeTheChoice(first, taskId);
+    first.scheduler.start();
+    await started.promise;
+    await first.close();
+
+    hang = false;
+    const second = harness({ file: first.file, executors: { ...platformPipelineExecutors(), subtitle } });
+    second.scheduler.start();
+    await second.scheduler.whenIdle();
+    expect(stageStatuses(second, taskId)).toEqual({
+      source: "succeeded", subtitle: "succeeded", asr: "skipped", proofread: "succeeded", chapter: "succeeded", summary: "succeeded",
+    });
   });
 });
 

@@ -167,6 +167,20 @@ export const shell = {
     collectionNew: "新建合集",
     collectionNewName: "新合集名称",
     autoProofread: "自动校对",
+    /** Where a link's first transcript comes from; only on the link tab. */
+    transcriptSource: {
+      label: "字幕来源",
+      platform: "优先平台字幕",
+      asr: "语音转写",
+      platformHint: "没有可用的平台字幕时自动转录",
+      asrHint: "不使用平台字幕，用转录模型转写",
+      asrListFailed: "没有读取到转录模型",
+      noAsrModel: "未选择转录模型，任务会等待配置",
+      /** Appended to the recognition line when the link is already in the library. */
+      inLibrary: "已有原文的内容会沿用原文，需要时可在内容页「重新转录」",
+      /** Read aloud between the hint and its action, where the screen shows a dot. */
+      pause: "，",
+    },
     submit: "开始处理",
     submitting: "提交中…",
     needUrl: "请先粘贴至少一条链接",

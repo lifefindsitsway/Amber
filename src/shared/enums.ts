@@ -104,6 +104,7 @@ export const STAGE_CONDITION_IDS = [
   "needs_asr",
   "auto_proofread_enabled",
   "no_platform_chapters",
+  "platform_subtitle_preferred",
   "is_local_file",
   "client_only",
 ] as const;

@@ -21,6 +21,24 @@ export const importSettingsSchema = z
   .strict();
 export type ImportSettings = z.infer<typeof importSettingsSchema>;
 
+/**
+ * Where a new platform Content's first transcript comes from: `platform` (the default) uses the
+ * platform's subtitles and transcribes only when they are missing or unusable; `asr` skips them
+ * and transcribes directly.
+ */
+export const TRANSCRIPT_SOURCES = ["platform", "asr"] as const;
+export type TranscriptSource = (typeof TRANSCRIPT_SOURCES)[number];
+
+/**
+ * Settings of a link import. Only links reach a platform's subtitles, so only they may name a
+ * transcript source; uploads, local files and collection additions keep the strict base schema
+ * and refuse the field.
+ */
+export const linkImportSettingsSchema = importSettingsSchema
+  .extend({ transcriptSource: z.enum(TRANSCRIPT_SOURCES).exactOptional() })
+  .strict();
+export type LinkImportSettings = z.infer<typeof linkImportSettingsSchema>;
+
 /** A subtitle carried with a new Content; format decided by content when not given. */
 export const initialSubtitleTextSchema = z
   .object({
@@ -77,7 +95,7 @@ export type ImportCollectionTarget = z.infer<typeof importCollectionTargetSchema
 export const importRequestSchema = z
   .object({
     items: z.array(importItemSchema).min(1),
-    settings: importSettingsSchema.default({ autoProofread: true }),
+    settings: linkImportSettingsSchema.default({ autoProofread: true }),
     collection: importCollectionTargetSchema.exactOptional(),
     /**
      * Every collection URL, including one a short link expands to, must carry `entries`;

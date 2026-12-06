@@ -28,6 +28,9 @@ export function conditionHolds(condition: StageConditionId, facts: ConditionFact
       return facts.sourceKind === undefined || !isPlatform(facts.sourceKind) || facts.subtitleVerdict !== "valid";
     case "auto_proofread_enabled":
       return facts.request.autoProofread === true;
+    case "platform_subtitle_preferred":
+      // Holds unless the user chose to transcribe; Tasks created before the choice existed never carry it.
+      return facts.request.transcriptSource !== "asr";
     case "no_platform_chapters":
       return !facts.hasPlatformChapters;
     case "is_local_file":

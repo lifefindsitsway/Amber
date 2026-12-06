@@ -178,6 +178,27 @@ function previewStale(): AmberError {
   return amberError("conflict", "the collection preview expired or no longer lists a chosen entry", { code: "conflict.collection_preview_stale" });
 }
 
+/**
+ * Choosing to transcribe while bringing one's own subtitle asks for two different first
+ * transcripts; the whole batch is refused before anything goes online or is written, naming
+ * every item that carries a subtitle.
+ */
+function refuseTranscriptionOverSubtitle(body: ImportRequest): void {
+  if (body.settings.transcriptSource !== "asr") {
+    return;
+  }
+  const paths = body.items.flatMap((item, index) => (item.initialSubtitle === undefined ? [] : [`items[${index}].initialSubtitle`]));
+  if (paths.length > 0) {
+    throw invalid(["settings.transcriptSource", ...paths].join(", "), "transcription was chosen while an initial subtitle was given");
+  }
+}
+
+/** The request without the transcript-source choice, which only decides a Content's first transcript. */
+function withoutTranscriptSource(requestJson: string): string {
+  const { transcriptSource: _chosen, ...rest } = JSON.parse(requestJson) as ProcessContentRequest;
+  return canonicalJson(rest);
+}
+
 function batchTooLarge(itemCount: number): AmberError {
   return amberError("invalid_request", "too many items in one import", {
     code: "invalid_request.batch_too_large",
@@ -246,7 +267,9 @@ function summaryRequestJson(scope: RepositoryScope, content: Content, requestJso
  * same intent or a change of template, output language or model alone answers with the Task
  * that wrote a summary still standing for these settings, and becomes a `regenerate_summary`
  * when there is none; anything else is a new `process_content`. With a primary,
- * `autoProofread` and `asrModelRef` take no part in either comparison.
+ * `autoProofread`, `asrModelRef` and `transcriptSource` take no part in either comparison, and
+ * `transcriptSource` is dropped from the request altogether: it only decides how a Content
+ * without a transcript gets its first one.
  * An idempotent replay answers what the first request did and never restores anything.
  *
  * A collection is listed whole (up to `COLLECTION_PREVIEW_ITEMS_MAX` entries) and resolved
@@ -285,6 +308,7 @@ export class ImportContentService {
     );
     let resolved: { items: ResolvedItem[]; collections: ExpandedCollection[] } = { items: [], collections: [] };
     if (replay === undefined) {
+      refuseTranscriptionOverSubtitle(body);
       if (body.items.length > IMPORT_BATCH_MAX) {
         throw batchTooLarge(body.items.length);
       }
@@ -960,6 +984,8 @@ export class ImportContentService {
       autoProofread: settings.autoProofread,
       templateRef: settings.templateRef,
       ...(settings.diarization === undefined ? {} : { diarization: settings.diarization }),
+      // The default (platform subtitles first) is stored as the field's absence.
+      ...(settings.transcriptSource === "asr" ? { transcriptSource: "asr" as const } : {}),
     };
     const found = scope.contents.findByPlatformIdentity(owner, item.source);
     if (found !== undefined) {
@@ -1005,13 +1031,16 @@ export class ImportContentService {
     return { content, task, createdIds };
   }
 
-  private reuseOrDerive(scope: RepositoryScope, outbox: Outbox, content: Content, requestJson: string, now: number): { task: Task; created: boolean } {
+  private reuseOrDerive(scope: RepositoryScope, outbox: Outbox, content: Content, submittedJson: string, now: number): { task: Task; created: boolean } {
     const tasks = scope.tasks.listByContent(content.userId, content.id);
-    const candidate = { id: "", kind: "process_content" as const, requestJson };
     const unfinished = tasks
       .filter((task) => !isTerminalProjection(task.statusProjection))
       .map((task) => ({ task, keys: laneKeys(task, content.source.kind) }));
     const primary = content.primaryTranscriptRevisionId;
+    // The transcript-source choice only decides a Content's first transcript: once there is a
+    // primary it is dropped from the request, so choosing to transcribe then is the default.
+    const requestJson = primary === undefined ? submittedJson : withoutTranscriptSource(submittedJson);
+    const candidate = { id: "", kind: "process_content" as const, requestJson };
     // Built only where a summary Task is compared or created: freezing its speakers may refuse it.
     const summaryJson = (): string | undefined => (primary === undefined ? undefined : summaryRequestJson(scope, content, requestJson, primary));
     const blocking = laneConflict(laneKeys(candidate, content.source.kind), unfinished);
@@ -1019,15 +1048,22 @@ export class ImportContentService {
       // The same re-import submitted again while its derived summary Task still runs.
       const summary = blocking.kind === "regenerate_summary" ? summaryJson() : undefined;
       const sameSummary = summary !== undefined && sameIntent("regenerate_summary", summary, blocking);
-      if (sameSummary || sameIntent(candidate.kind, requestJson, blocking)) {
+      // Compared as submitted, so the same settings sent again while their Task runs reuse it,
+      // even after that Task has produced the primary. With a primary the choice is no
+      // difference on either side: a Task created after the primary never carries it.
+      const sameProcessing =
+        sameIntent(candidate.kind, submittedJson, blocking) ||
+        (primary !== undefined && blocking.kind === candidate.kind && sameIntent(candidate.kind, requestJson, { kind: blocking.kind, requestJson: withoutTranscriptSource(blocking.requestJson) }));
+      if (sameSummary || sameProcessing) {
         return { task: blocking, created: false };
       }
       throw mutationLaneError(blocking, "another unfinished task works on this content");
     }
 
     const latest = tasks.filter((task) => task.kind === "process_content").at(-1);
-    // With a primary, neither choice changes what the Task would do to the Content now.
-    const ignore = primary === undefined ? UNUSED_PROMPT_FIELDS : ["autoProofread", "asrModelRef", ...PROOFREAD_PROMPT_FIELDS, ...UNUSED_PROMPT_FIELDS];
+    // With a primary, none of these choices changes what the Task would do to the Content now.
+    const ignore =
+      primary === undefined ? UNUSED_PROMPT_FIELDS : ["autoProofread", "asrModelRef", "transcriptSource", ...PROOFREAD_PROMPT_FIELDS, ...UNUSED_PROMPT_FIELDS];
     const differences = latest === undefined ? undefined : requestDifferences(requestJson, latest.requestJson, ignore);
     const sameAsLatest = latest !== undefined && latest.statusProjection === "succeeded" && differences?.length === 0;
     if (sameAsLatest && primary === undefined) {

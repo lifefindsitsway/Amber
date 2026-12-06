@@ -9,7 +9,7 @@ describe("Task.kind → StageRun graph", () => {
   it("chains the platform process_content graph with its conditions and requirements", () => {
     expect(shape("process_content", "bilibili")).toEqual([
       ["source", "", "", ""],
-      ["subtitle", "source", "", ""],
+      ["subtitle", "source", "platform_subtitle_preferred", ""],
       ["asr", "subtitle", "needs_asr", "asr_configured"],
       ["proofread", "asr", "auto_proofread_enabled", "llm_configured"],
       ["chapter", "proofread", "no_platform_chapters", "llm_configured"],

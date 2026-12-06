@@ -13,6 +13,7 @@ import {
   type ImportRequest,
   type ImportResponse,
   type RelatedCollection,
+  type TranscriptSource,
 } from "../../shared/dto/import.ts";
 import type { LocalFileRequest } from "../../shared/dto/local-media.ts";
 import type { AsrModelRefDto, ModelRefDto } from "../../shared/dto/model-ref.ts";
@@ -66,6 +67,7 @@ import {
   videoIdOf,
 } from "./import-check.tsx";
 import { ImportPackButton, PackActiveNotice } from "./content-pack/pack-entry.tsx";
+import { TranscriptSourceField, TranscriptSourceInLibraryNote } from "./new-page-transcript-source.tsx";
 
 /** Builtin template id used when the user has not chosen a default. */
 const FALLBACK_TEMPLATE_ID = "summary.core";
@@ -260,6 +262,8 @@ export function NewPage() {
   const [asrChoice, setAsrChoice] = useState<AsrModelRefDto | null | undefined>(undefined);
   const [languageChoice, setLanguageChoice] = useState<string | undefined>(undefined);
   const [collectionChoice, setCollectionChoice] = useState("");
+  // Not remembered between visits: transcribing instead of using platform subtitles is asked for each time.
+  const [transcriptSource, setTranscriptSource] = useState<TranscriptSource>("platform");
   const [newCollectionName, setNewCollectionName] = useState("");
   // `undefined` until the user touches 「自动校对」: then it follows whether a subtitle is attached.
   const [autoProofreadChoice, setAutoProofreadChoice] = useState<boolean | undefined>(undefined);
@@ -654,6 +658,8 @@ export function NewPage() {
           autoProofread,
           ...(modelRef === undefined ? {} : { modelRef }),
           ...asrSetting,
+          // Only the link tab offers the choice; the subtitle tab's link brings its own transcript.
+          ...(tab === "link" && transcriptSource === "asr" ? { transcriptSource } : {}),
         },
         ...(collection === undefined ? {} : { collection }),
         confirmCollections: true,
@@ -938,6 +944,10 @@ export function NewPage() {
   const recognitionExtras = [
     // Once the import itself refused the link, the field error says it; the check would say it twice.
     ...(importCheckShown(check) && refusedText === undefined ? [<ImportCheckNote key="check" check={check} />] : []),
+    // A link in the library keeps its transcript: choosing transcription changes nothing for it.
+    ...(transcriptSource === "asr" && refusedText === undefined && check?.phase === "done" && check.answer.contentId !== undefined
+      ? [<TranscriptSourceInLibraryNote key="transcript-source" />]
+      : []),
     ...(loginHint === undefined ? [] : [<SubtitleLoginNote key="login" state={loginHint} />]),
   ];
   // The collection the box's video belongs to, a block of its own under the line; not once the import refused the link.
@@ -1199,6 +1209,21 @@ export function NewPage() {
           </button>
           {showSettings ? (
             <div className="grid grid-cols-1 gap-x-4 gap-y-5 border-t border-line p-4 sm:grid-cols-2">
+              {/* Filled row by row: output language and template, the two models, the collection and the transcript source; a hidden cell lets the next ones move up. */}
+              <div className="flex min-w-0 flex-col gap-1.5 text-sm">
+                <label htmlFor={`${formId}-language`}>{t("shell.newPage.outputLanguage")}</label>
+                <Select
+                  id={`${formId}-language`}
+                  value={outputLanguage}
+                  options={languageOptions.map((tag) => ({
+                    value: tag,
+                    label: languageLabel(tag),
+                  }))}
+                  onChange={setLanguageChoice}
+                  placeholder={languageLabel(outputLanguage)}
+                  testId="new-output-language"
+                />
+              </div>
               <div className="flex min-w-0 flex-col gap-1.5 text-sm">
                 <label htmlFor={`${formId}-template`}>{t("shell.newPage.template")}</label>
                 <Select
@@ -1259,20 +1284,6 @@ export function NewPage() {
                   )}
                 </div>
               )}
-              <div className="flex min-w-0 flex-col gap-1.5 text-sm">
-                <label htmlFor={`${formId}-language`}>{t("shell.newPage.outputLanguage")}</label>
-                <Select
-                  id={`${formId}-language`}
-                  value={outputLanguage}
-                  options={languageOptions.map((tag) => ({
-                    value: tag,
-                    label: languageLabel(tag),
-                  }))}
-                  onChange={setLanguageChoice}
-                  placeholder={languageLabel(outputLanguage)}
-                  testId="new-output-language"
-                />
-              </div>
               {tab === "upload" || tab === "local" ? null : (
                 <div className="flex min-w-0 flex-col gap-1.5 text-sm">
                   <label htmlFor={`${formId}-collection`}>{t("shell.newPage.collection")}</label>
@@ -1286,6 +1297,17 @@ export function NewPage() {
                   />
                 </div>
               )}
+              {tab === "link" ? (
+                <TranscriptSourceField
+                  id={`${formId}-transcript-source`}
+                  value={transcriptSource}
+                  onChange={setTranscriptSource}
+                  asrList={asrProfiles.isError ? "failed" : asrProfiles.data === undefined || settings.data === undefined ? "loading" : "read"}
+                  asrModelChosen={asrModelRef !== undefined}
+                  asrModelsExist={asrOptions.some((profile) => profile.models.length > 0)}
+                  onRetryAsrList={() => void asrProfiles.refetch()}
+                />
+              ) : null}
               {tab !== "upload" && tab !== "local" && collectionChoice === NEW_COLLECTION ? (
                 <div className="flex min-w-0 flex-col gap-1.5 text-sm sm:col-span-2">
                   <label htmlFor={`${formId}-collection-name`}>{t("shell.newPage.collectionNewName")}</label>

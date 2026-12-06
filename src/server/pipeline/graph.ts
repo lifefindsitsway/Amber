@@ -41,7 +41,7 @@ export function stageGraph(kind: TaskKind, sourceKind: ContentSourceKind | undef
         throw new TypeError("process_content needs a Content target");
       }
       return isPlatform(sourceKind)
-        ? chain([{ stage: "source" }, { stage: "subtitle" }, ...downstreamOfTranscript])
+        ? chain([{ stage: "source" }, { stage: "subtitle", condition: "platform_subtitle_preferred" }, ...downstreamOfTranscript])
         : chain([{ stage: "media", heavy: true }, ...downstreamOfTranscript]);
     case "retranscribe":
       return [{ stage: "asr", dependencies: [], requirement: "asr_configured" }];

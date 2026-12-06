@@ -61,7 +61,8 @@ describe("/api/collections", () => {
   it("validates item bodies: exactly one of url and contentId", async () => {
     const { app } = await setup();
     const { id } = (await app.inject({ method: "POST", url: "/api/collections", headers: auth, payload: { name: "C" } })).json();
-    for (const payload of [{}, { url: WATCH, contentId: "x" }]) {
+    // A link added to a collection keeps the base import settings, which name no transcript source.
+    for (const payload of [{}, { url: WATCH, contentId: "x" }, { url: WATCH, settings: { autoProofread: true, transcriptSource: "asr" } }]) {
       expect((await app.inject({ method: "POST", url: `/api/collections/${id}/items`, headers: auth, payload })).statusCode).toBe(400);
     }
     expect((await app.inject({ method: "POST", url: "/api/collections", headers: auth, payload: { name: " " } })).statusCode).toBe(400);

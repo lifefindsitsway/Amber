@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { importRequestSchema, inspectResponseSchema } from "../../../src/shared/dto/import.ts";
+import { importRequestSchema, importSettingsSchema, inspectResponseSchema, linkImportSettingsSchema } from "../../../src/shared/dto/import.ts";
 
 describe("importRequestSchema", () => {
   it("defaults autoProofread to true and accepts several items", () => {
@@ -32,6 +32,23 @@ describe("importRequestSchema", () => {
     expect(importRequestSchema.safeParse({ items: [{ url: "a" }], settings: { modelRef: { providerProfileId: "p" } } }).success).toBe(false);
     expect(importRequestSchema.safeParse({ items: [{ url: "a" }], settings: { outputLanguage: "zh-CN" } }).success).toBe(true);
     expect(importRequestSchema.safeParse({ items: [{ url: "a" }], settings: { outputLanguage: "中文" } }).success).toBe(false);
+  });
+});
+
+describe("transcript source", () => {
+  it("is accepted on a link import as platform or asr, and nothing else", () => {
+    for (const transcriptSource of ["platform", "asr"]) {
+      expect(importRequestSchema.parse({ items: [{ url: "a" }], settings: { autoProofread: true, transcriptSource } }).settings).toEqual({ autoProofread: true, transcriptSource });
+    }
+    for (const transcriptSource of ["subtitle", "", null, 1]) {
+      expect(importRequestSchema.safeParse({ items: [{ url: "a" }], settings: { autoProofread: true, transcriptSource } }).success).toBe(false);
+    }
+    expect(linkImportSettingsSchema.safeParse({ autoProofread: true }).success).toBe(true);
+  });
+
+  it("is refused by the base settings that uploads, local files and collection additions use", () => {
+    expect(importSettingsSchema.safeParse({ autoProofread: true, transcriptSource: "asr" }).success).toBe(false);
+    expect(importSettingsSchema.safeParse({ autoProofread: true, transcriptSource: "platform" }).success).toBe(false);
   });
 });
 

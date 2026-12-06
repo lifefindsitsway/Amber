@@ -189,6 +189,8 @@ describe("upload", () => {
       ["duplicate part", [field("allowDuplicate", "true"), field("allowDuplicate", "true"), media()], "invalid_request"],
       ["unknown part", [field("extra", "x"), media()], "invalid_request"],
       ["bad settings", [field("settings", "{nope"), media()], "invalid_request"],
+      // Only a link reaches a platform's subtitles: an upload's settings cannot name a transcript source.
+      ["transcript source", [field("settings", JSON.stringify({ autoProofread: true, transcriptSource: "asr" })), media()], "invalid_request"],
       ["bad flag", [field("allowDuplicate", "yes"), media()], "invalid_request"],
       ["subtitle without language", [file("subtitle", SRT), media()], "invalid_request"],
       ["subtitle not UTF-8", [field("subtitleLanguage", "zh"), file("subtitle", Buffer.from([0xc4, 0xe3, 0xba, 0xc3])), media()], "invalid_request.subtitle_encoding"],

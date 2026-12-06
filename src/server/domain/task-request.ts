@@ -35,7 +35,10 @@ export const promptRefsSchema = z.record(z.string().min(1), z.object({ id: z.str
  * model chosen at submission; without it, a Content that needs transcription waits for
  * one to be chosen. `diarization` is the speaker identification frozen at submission (the
  * request's own, else the user's setting); requests stored before it existed lack it and
- * are read as `off`. It does not take part in intent comparison either.
+ * are read as `off`. It does not take part in intent comparison either. `transcriptSource` is
+ * present only as `"asr"`: the user chose to transcribe instead of using the platform's
+ * subtitles. The default (platform subtitles first) is stored as its absence, so requests made
+ * before the field existed read the same.
  */
 export const processContentRequestSchema = z
   .object({
@@ -49,6 +52,7 @@ export const processContentRequestSchema = z
     templateRef: templateRefSchema.exactOptional(),
     initialSubtitleRevisionId: z.string().min(1).exactOptional(),
     diarization: diarizationRequestSchema.exactOptional(),
+    transcriptSource: z.literal("asr").exactOptional(),
   })
   .strict();
 export type ProcessContentRequest = z.infer<typeof processContentRequestSchema>;
@@ -328,6 +332,8 @@ export interface TaskRequestView {
   diarization?: DiarizationRequest;
   /** A re-transcription made only to compare speakers with; absent = an ordinary one. */
   comparison?: true;
+  /** `"asr"`: skip the platform's subtitles and transcribe; absent = platform subtitles first. */
+  transcriptSource?: "asr";
 }
 
 const requestViewSchema = z.object({
@@ -339,6 +345,7 @@ const requestViewSchema = z.object({
   promptRefs: promptRefsSchema.exactOptional(),
   diarization: diarizationRequestSchema.exactOptional(),
   comparison: z.literal(true).exactOptional(),
+  transcriptSource: z.literal("asr").exactOptional(),
 });
 
 export function taskRequestView(requestJson: string): TaskRequestView {

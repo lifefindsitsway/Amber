@@ -18,7 +18,7 @@ const EXPECTED: Readonly<Record<string, readonly (string | number)[]>> = {
   STAGE_IDS: ["source", "media", "subtitle", "asr", "proofread", "chapter", "summary", "highlight", "translate", "collection_summary", "burn", "cache_media"],
   STAGE_STATUSES: ["pending", "waiting_configuration", "running", "succeeded", "failed", "skipped", "interrupted", "cancelled"],
   WORK_UNIT_STATUSES: ["pending", "running", "succeeded", "failed", "waiting_user_action", "interrupted", "cancelled"],
-  STAGE_CONDITION_IDS: ["needs_asr", "auto_proofread_enabled", "no_platform_chapters", "is_local_file", "client_only"],
+  STAGE_CONDITION_IDS: ["needs_asr", "auto_proofread_enabled", "no_platform_chapters", "platform_subtitle_preferred", "is_local_file", "client_only"],
   ASR_PROVIDERS: ["elevenlabs", "dashscope"],
   STAGE_REQUIREMENT_IDS: ["llm_configured", "asr_configured"],
   TASK_KINDS: [

@@ -1933,3 +1933,158 @@ describe("the collection a pasted video belongs to", () => {
     expect(await h.importContent.inspect(LOCAL, { url, discoverCollection: true })).toEqual(answer);
   });
 });
+
+describe("choosing to transcribe instead of using the platform's subtitles", () => {
+  const SPACE = "https://space.bilibili.com/1/lists/2?type=season";
+  const requestOf = (taskId: string | undefined) => JSON.parse(taskOf(h0(), taskId as string).requestJson) as Record<string, unknown>;
+  let current: Harness | undefined;
+  const h0 = () => current as Harness;
+  function fresh(): Harness {
+    current = harness();
+    return current;
+  }
+
+  it("writes the choice into the request only when it is transcription; the default and an explicit platform choice store nothing", async () => {
+    const h = fresh();
+    const asr = await h.importContent.import(LOCAL, request({ transcriptSource: "asr" }, `https://www.bilibili.com/video/${bvid(1)}`));
+    expect(requestOf(asr.body.taskIds[0])).toMatchObject({ transcriptSource: "asr" });
+    for (const [index, settings] of [{}, { transcriptSource: "platform" }].entries()) {
+      const answer = await h.importContent.import(LOCAL, importRequestSchema.parse(request(settings, `https://www.bilibili.com/video/${bvid(2 + index)}`)));
+      expect(requestOf(answer.body.taskIds[0])).not.toHaveProperty("transcriptSource");
+    }
+  });
+
+  it("refuses transcription together with an initial subtitle for the whole batch, naming each item, before going online or writing anything", async () => {
+    const h = fresh();
+    const body = {
+      items: [{ url: WATCH }, { url: "https://www.youtube.com/watch?v=aaaaaaaaaaa", initialSubtitle: { text: SRT, language: "en" } }],
+      settings: { autoProofread: true, transcriptSource: "asr" as const },
+    };
+    const error = await errorOf(() => h.importContent.import(LOCAL, body));
+    expect(error?.code).toBe("invalid_request");
+    expect(error?.userMessage).toContain("settings.transcriptSource");
+    expect(error?.userMessage).toContain("items[1].initialSubtitle");
+    expect(error?.userMessage).not.toContain("items[0]");
+    expect(h.platforms.youtube.calls).toEqual([]);
+    for (const table of ["content", "import_batch", "task", "transcript_revision"]) {
+      expect(countRows(h.db, table)).toBe(0);
+    }
+    // The same subtitle with the default choice is accepted.
+    const accepted = await h.importContent.import(LOCAL, { ...body, settings: { autoProofread: true } });
+    expect(accepted.body.contentIds).toHaveLength(2);
+  });
+
+  it("reuses the unfinished Task when the same settings are sent again, and refuses the default while it holds the lane", async () => {
+    const h = fresh();
+    const first = await h.importContent.import(LOCAL, request({ transcriptSource: "asr" }));
+    const again = await h.importContent.import(LOCAL, request({ transcriptSource: "asr" }));
+    expect(again.body.taskIds).toEqual(first.body.taskIds);
+    // The running Task has since produced a primary: the same settings still reuse it.
+    givePrimary(h, first.body.contentIds[0] as string);
+    const afterPrimary = await h.importContent.import(LOCAL, request({ transcriptSource: "asr" }));
+    expect(afterPrimary.body.taskIds).toEqual(first.body.taskIds);
+    expect(countRows(h.db, "task")).toBe(1);
+
+    const other = fresh();
+    await other.importContent.import(LOCAL, request({ transcriptSource: "asr" }));
+    expect(await codeOf(() => other.importContent.import(LOCAL, request()))).toBe("conflict.mutation_lane");
+  });
+
+  it("with a primary, answers exactly as the default does: the same Task, or the same regenerate_summary without the choice", async () => {
+    const h = fresh();
+    const modelRef = configureLlm(h);
+    const first = await summarized(h, { modelRef });
+    expect(taskOf(h, first.body.taskIds[0] as string).statusProjection).toBe("succeeded");
+    const same = await h.importContent.import(LOCAL, request({ modelRef, transcriptSource: "asr" }));
+    expect(same.body.taskIds).toEqual(first.body.taskIds);
+    expect(countRows(h.db, "task")).toBe(1);
+
+    await h.scheduler.stop();
+    const changed = await h.importContent.import(LOCAL, request({ modelRef, outputLanguage: "en", transcriptSource: "asr" }));
+    const summary = taskOf(h, changed.body.taskIds[0] as string);
+    expect(summary.kind).toBe("regenerate_summary");
+    expect(JSON.parse(summary.requestJson)).not.toHaveProperty("transcriptSource");
+    // The default sent next is the same intent as that unfinished summary Task.
+    const byDefault = await h.importContent.import(LOCAL, request({ modelRef, outputLanguage: "en" }));
+    expect(byDefault.body.taskIds).toEqual(changed.body.taskIds);
+  });
+
+  it("with a primary after a failed pass, starts the new pass without the choice, and the same settings reuse it", async () => {
+    const h = fresh();
+    h.executors.source = { run: async () => Promise.reject(amberError("paid_content")) };
+    const failing = await h.importContent.import(LOCAL, request());
+    await drain(h);
+    await h.scheduler.stop();
+    expect(taskOf(h, failing.body.taskIds[0] as string).statusProjection).toBe("failed");
+    givePrimary(h, failing.body.contentIds[0] as string);
+    const next = await h.importContent.import(LOCAL, request({ transcriptSource: "asr" }));
+    expect(taskOf(h, next.body.taskIds[0] as string).kind).toBe("process_content");
+    expect(requestOf(next.body.taskIds[0])).not.toHaveProperty("transcriptSource");
+    const again = await h.importContent.import(LOCAL, request({ transcriptSource: "asr" }));
+    expect(again.body.taskIds).toEqual(next.body.taskIds);
+  });
+
+  it("without a primary, keeps the choice in the new pass: after a succeeded default pass, after a failure and after a cancellation", async () => {
+    const h = fresh();
+    const modelRef = configureLlm(h);
+    const first = await h.importContent.import(LOCAL, request({ modelRef }));
+    await drain(h);
+    expect(taskOf(h, first.body.taskIds[0] as string).statusProjection).toBe("succeeded");
+    const afterSuccess = await h.importContent.import(LOCAL, request({ modelRef, transcriptSource: "asr" }));
+    expect(afterSuccess.body.taskIds).not.toEqual(first.body.taskIds);
+    expect(taskOf(h, afterSuccess.body.taskIds[0] as string).kind).toBe("process_content");
+    expect(requestOf(afterSuccess.body.taskIds[0])).toMatchObject({ transcriptSource: "asr" });
+
+    const failed = fresh();
+    failed.executors.source = { run: async () => Promise.reject(amberError("paid_content")) };
+    const failing = await failed.importContent.import(LOCAL, request());
+    await drain(failed);
+    expect(taskOf(failed, failing.body.taskIds[0] as string).statusProjection).toBe("failed");
+    const afterFailure = await failed.importContent.import(LOCAL, request({ transcriptSource: "asr" }));
+    expect(afterFailure.body.taskIds).not.toEqual(failing.body.taskIds);
+    expect(requestOf(afterFailure.body.taskIds[0])).toMatchObject({ kind: "process_content", transcriptSource: "asr" });
+
+    const cancelledHarness = fresh();
+    const cancelled = await cancelledHarness.importContent.import(LOCAL, request());
+    cancelledHarness.tasks.cancel(LOCAL, cancelled.body.taskIds[0] as string);
+    expect(taskOf(cancelledHarness, cancelled.body.taskIds[0] as string).statusProjection).toBe("cancelled");
+    const afterCancel = await cancelledHarness.importContent.import(LOCAL, request({ transcriptSource: "asr" }));
+    expect(afterCancel.body.taskIds).not.toEqual(cancelled.body.taskIds);
+    expect(requestOf(afterCancel.body.taskIds[0])).toMatchObject({ kind: "process_content", transcriptSource: "asr" });
+  });
+
+  it("decides part by part on a multi-part submission", async () => {
+    const h = fresh();
+    const modelRef = configureLlm(h);
+    threeParts(h);
+    const first = await h.importContent.import(LOCAL, { items: [{ url: LINK, parts: "all" }], settings: { autoProofread: true, modelRef } });
+    await drain(h);
+    await h.scheduler.stop();
+    givePrimary(h, first.body.contentIds[0] as string);
+    const again = await h.importContent.import(LOCAL, { items: [{ url: LINK, parts: "all" }], settings: { autoProofread: true, modelRef, transcriptSource: "asr" } });
+    expect(again.body.contentIds).toEqual(first.body.contentIds);
+    const tasks = again.body.taskIds.map((id) => taskOf(h, id));
+    // The part with a primary is answered as the default would be; the others start over transcribing.
+    expect(tasks.map((task) => task.kind)).toEqual(["regenerate_summary", "process_content", "process_content"]);
+    expect(JSON.parse(tasks[0]?.requestJson as string)).not.toHaveProperty("transcriptSource");
+    expect(tasks.slice(1).map((task) => (JSON.parse(task.requestJson) as { transcriptSource?: string }).transcriptSource)).toEqual(["asr", "asr"]);
+  });
+
+  it("decides entry by entry on a collection", async () => {
+    const h = fresh();
+    h.platforms.bilibili.collections.set("1_2", {
+      title: "Course",
+      items: [0, 1].map((i) => ({ platformContentId: bvid(i), platformPartId: `${bvid(i)}-cid`, title: `Lecture ${i + 1}`, canonicalUrl: `https://www.bilibili.com/video/${bvid(i)}` })),
+    });
+    const modelRef = configureLlm(h);
+    const first = await h.importContent.import(LOCAL, request({ modelRef }, SPACE));
+    await drain(h);
+    await h.scheduler.stop();
+    givePrimary(h, first.body.contentIds[1] as string);
+    const again = await h.importContent.import(LOCAL, request({ modelRef, transcriptSource: "asr" }, SPACE));
+    const tasks = again.body.taskIds.map((id) => taskOf(h, id));
+    expect(tasks.map((task) => task.kind)).toEqual(["process_content", "regenerate_summary"]);
+    expect(JSON.parse(tasks[0]?.requestJson as string)).toMatchObject({ transcriptSource: "asr" });
+    expect(JSON.parse(tasks[1]?.requestJson as string)).not.toHaveProperty("transcriptSource");
+  });
+});
