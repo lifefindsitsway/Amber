@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import { Outlet, useNavigate } from "react-router";
 import { usePatchSettings, useSettings } from "../api/queries.ts";
 import type { CommandContext } from "../commands.ts";
@@ -36,6 +36,7 @@ export function AppShell() {
   useBlockedKeys(DESKTOP_BLOCKED_BROWSER_KEYS, useDesktop());
   useTaskNotifications();
   useContentEventSync();
+  useDocumentLocked();
 
   return (
     <SidebarWidthProvider>
@@ -50,4 +51,21 @@ export function AppShell() {
       </div>
     </SidebarWidthProvider>
   );
+}
+
+/**
+ * Marks the document while the shell is shown, so the stylesheet keeps the window itself from
+ * scrolling: every page scrolls inside its own regions, and anything that slips past them
+ * (an absolutely positioned label whose containing block is the page) is clipped instead of
+ * giving the window a scrollbar that takes width from the layout. Pages outside the shell
+ * (sign-in, first-run setup) keep ordinary page scrolling for short or zoomed windows.
+ */
+function useDocumentLocked(): void {
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    root.dataset["appShell"] = "";
+    return () => {
+      delete root.dataset["appShell"];
+    };
+  }, []);
 }

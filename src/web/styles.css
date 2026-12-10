@@ -323,6 +323,16 @@ body {
   overscroll-behavior-y: none;
 }
 
+/*
+ * Inside the app shell (marked on <html> while it is shown) the window never scrolls: pages
+ * scroll in their own regions, and an element that escapes them is clipped rather than adding
+ * a window scrollbar that narrows the layout under it.
+ */
+html[data-app-shell],
+html[data-app-shell] body {
+  overflow: hidden;
+}
+
 /* The desktop window has no tab history to swipe through, so it stops horizontal overscroll too. */
 html[data-shell="desktop"],
 html[data-shell="desktop"] body {

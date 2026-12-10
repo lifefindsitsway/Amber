@@ -100,6 +100,16 @@ const CHAT_FLOAT_WIDTH_PX = 480;
 const CHAT_FLOAT_HEIGHT_SHARE = 0.6;
 const OUTPUTS_MIN_PX = 320;
 const MIDDLE_MIN_PX = 360;
+/**
+ * Classes for the box the middle column scrolls in, in every layout. The player sizes its
+ * height from that box's width, so the width must not depend on whether the box scrolls:
+ * the gutter is kept for a classic scrollbar (as on Windows) even when nothing overflows,
+ * otherwise a player just tall enough to overflow would add the scrollbar, shrink, stop
+ * overflowing, drop it, grow again and keep flickering. `relative` makes the box the
+ * containing block of absolutely positioned descendants (visually hidden labels included),
+ * so they are clipped by it instead of reaching past the window and scrolling the document.
+ */
+const MIDDLE_SCROLLER = "relative [scrollbar-gutter:stable]";
 const OUTPUTS_DEFAULT_PX = 480;
 /** The splitter and column borders between the middle and right columns. */
 const GUTTER_PX = 8;
@@ -521,7 +531,7 @@ function Columns(props: { subtitleEditRequest: number; onPlayingCache: (assetId:
             </button>
           ))}
         </div>
-        <div className="min-h-0 flex-1 overflow-auto">{singleView === "middle" ? middle : <OutputTabs />}</div>
+        <div className={`min-h-0 flex-1 overflow-auto ${MIDDLE_SCROLLER}`}>{singleView === "middle" ? middle : <OutputTabs />}</div>
       </div>
     );
     return (
@@ -535,7 +545,7 @@ function Columns(props: { subtitleEditRequest: number; onPlayingCache: (assetId:
   if (width < BREAKPOINT_DRAWER_PX) {
     const layout = (
       <div className="relative flex h-full" data-layout="drawer">
-        <div className="min-w-0 flex-1 overflow-auto">{middle}</div>
+        <div className={`min-w-0 flex-1 overflow-auto ${MIDDLE_SCROLLER}`}>{middle}</div>
         {drawerOpen ? (
           <aside className="absolute inset-y-0 right-0 z-20 w-[min(90%,480px)] border-l border-line bg-surface shadow-xl" data-testid="outputs-drawer">
             <OutputTabs />
@@ -593,7 +603,7 @@ function Columns(props: { subtitleEditRequest: number; onPlayingCache: (assetId:
     <div className="flex h-full" data-layout="columns">
       {swapped ? outputs : null}
       {swapped ? gap : null}
-      <div className={`min-w-0 flex-1 overflow-auto ${middleCollapsed ? "hidden" : ""}`} data-testid="middle-column">
+      <div className={`min-w-0 flex-1 overflow-auto ${MIDDLE_SCROLLER} ${middleCollapsed ? "hidden" : ""}`} data-testid="middle-column">
         {middle}
       </div>
       {swapped ? null : gap}
