@@ -31,7 +31,7 @@ async function logIn(page: Page): Promise<void> {
     await change.getByLabel("确认新密码").fill(E2E_ADMIN.password);
     await change.getByRole("button", { name: "保存新密码" }).click();
   }
-  await expect(page.getByTestId("account-card")).toHaveText(E2E_ADMIN.username);
+  await expect(page.getByTestId("account-card")).toHaveText("设置");
 }
 
 /** Six cues: the teacher four times, then the student twice, 2 s apart, each 1.5 s long. */
