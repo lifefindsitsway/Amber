@@ -37,7 +37,7 @@ export const contentPack = {
     collectionTooMany: "合集超过 {{max}} 条，请在全部内容页按合集筛选后分批选择",
     collectionEmpty: "合集里还没有内容",
     settingsTitle: "内容包",
-    settingsIntro: "挑选若干内容带到另一台设备，或把别处导出的内容包合并进这里的资料库。导出从「全部内容」里选择，或在内容页、合集页的「⋯」菜单里找到。",
+    settingsIntro: "适合把几条内容带到另一台设备，或合并进已有的资料库：可以反复导入，只新增、不覆盖这里的资料。包里有字幕稿、笔记、插图与音视频文件，没有总结、对话等 AI 结果和各项设置；要搬走全部资料请用「导出备份」。导出从「全部内容」里选择，或在内容页、合集页的「⋯」菜单里找到。",
   },
   /** A running job found again after the page was reloaded or the dialog closed. */
   active: {

@@ -1,4 +1,4 @@
-import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { UPDATE_CHECK_TIMEOUT_MS } from "../../../src/shared/defaults.ts";
 import type { AppError } from "../../../src/shared/errors.ts";
@@ -657,11 +657,176 @@ describe("about dialog update area", () => {
     expect(localStorage.getItem(AUTO_CHECK_KEY)).toBe("1");
   });
 
-  it("has no update area outside the desktop client but still links the source", async () => {
+  it("has no update area for a local backend opened in a plain browser but still links the source", async () => {
     fakeShell.desktop = false;
-    mockApi({ "GET /api/version": { body: { version: "0.1.0", mode: "server" } } });
-    renderApp(<AboutDialog open onOpenChange={() => undefined} />, { mode: "server" });
+    mockApi({ "GET /api/version": { body: { version: "0.1.0", mode: "local" } } });
+    renderApp(<AboutDialog open onOpenChange={() => undefined} />);
     expect((await screen.findByTestId("about-source")).getAttribute("href")).toBe("https://github.com/lifefindsitsway/Amber");
     expect(screen.queryByTestId("about-update")).toBeNull();
+  });
+});
+
+describe("server mode", () => {
+  const ADMIN = { userId: "local", username: "admin", role: "admin", mode: "server", mustChangePassword: false };
+  const NEWER = { currentVersion: "0.9.2", latest: { version: "0.9.3", pubDate: 1_796_000_000_000, notes: "新增\n- 修复 <b>若干</b> 问题" } };
+  const UNREACHABLE = {
+    status: 422,
+    body: { error: { class: "source_unreachable", code: "source_unreachable", retryDisposition: "safe", userMessage: "暂时连不上平台，稍后重试" } },
+  };
+
+  type Answer = { status?: number; body: unknown };
+
+  /** A server backend whose update check answers in turn from `answers`, the last one repeated. */
+  function serverApi(answers: Answer[], me: object = ADMIN) {
+    let index = 0;
+    return mockApi({
+      "GET /api/version": { body: { version: "0.9.2", mode: "server" } },
+      "GET /api/auth/me": { body: me },
+      "GET /api/system/update-check": () => answers[Math.min(index++, answers.length - 1)] as Answer,
+    });
+  }
+
+  beforeEach(() => {
+    fakeShell.desktop = false;
+  });
+
+  describe("dependencies", () => {
+    async function configured(answers: Answer[]) {
+      const { calls } = serverApi(answers);
+      const controller = new UpdateController();
+      renderApp(
+        <UpdateProvider controller={controller}>
+          <span />
+        </UpdateProvider>,
+        { mode: "server" },
+      );
+      await waitFor(() => expect(controller.isConfigured()).toBe(true));
+      return { controller, calls };
+    }
+
+    it("checks through the backend and never asks the updater plugin", async () => {
+      const { controller, calls } = await configured([{ body: NEWER }]);
+      await controller.check({ manual: true });
+      expect(controller.getState()).toMatchObject({ status: "available", version: "0.9.3", notes: "新增\n- 修复 <b>若干</b> 问题" });
+      expect(calls.filter((call) => call.path === "/api/system/update-check")).toHaveLength(1);
+      expect(tauri.check).not.toHaveBeenCalled();
+    });
+
+    it("reports up to date when the backend names no newer release", async () => {
+      const { controller } = await configured([{ body: { currentVersion: "0.9.3" } }]);
+      await controller.check({ manual: true });
+      expect(controller.getState().status).toBe("up_to_date");
+    });
+
+    it("reads an unreachable feed as such, and never downloads or installs", async () => {
+      const { controller, calls } = await configured([UNREACHABLE, { body: NEWER }]);
+      await controller.check({ manual: true });
+      expect(controller.getState()).toMatchObject({ status: "failed", error: { step: "check", kind: "unreachable" } });
+      await controller.check({ manual: true });
+      await controller.download();
+      expect(controller.getState().status).toBe("failed");
+      expect(fakeShell.updateDownload).not.toHaveBeenCalled();
+      expect(calls.some((call) => call.path === "/api/system/maintenance")).toBe(false);
+    });
+  });
+
+  describe("about dialog", () => {
+    function setup(answers: Answer[]) {
+      const api = serverApi(answers);
+      const controller = new UpdateController();
+      renderApp(
+        <UpdateProvider controller={controller}>
+          <AboutDialog open onOpenChange={() => undefined} />
+        </UpdateProvider>,
+        { mode: "server" },
+      );
+      return { ...api, controller };
+    }
+
+    it("shows the update area with each check result, the release page instead of downloading", async () => {
+      const { controller } = setup([{ body: { currentVersion: "0.9.2" } }, { body: NEWER }, UNREACHABLE]);
+      const area = await screen.findByTestId("about-update");
+      await waitFor(() => expect(controller.isConfigured()).toBe(true));
+      expect(screen.getByTestId("about-version").textContent).toBe("0.9.2");
+      expect(within(area).getByTestId("about-update-server-hint").textContent).toBe("服务端不在网页里下载或安装更新，请按部署说明在服务器上手动升级。");
+
+      fireEvent.click(within(area).getByTestId("about-update-check"));
+      await waitFor(() => expect(within(area).getByTestId("about-update-status").textContent).toBe("已是最新版本"));
+      expect(within(area).queryByTestId("about-update-release-notes")).toBeNull();
+
+      fireEvent.click(within(area).getByTestId("about-update-check"));
+      await waitFor(() => expect(within(area).getByTestId("about-update-status").textContent).toBe("发现新版本 0.9.3"));
+      const notes = within(area).getByTestId("about-update-release-notes");
+      expect([notes.textContent, notes.getAttribute("href"), notes.getAttribute("target")]).toEqual(["查看升级说明", "https://github.com/lifefindsitsway/Amber/releases/tag/v0.9.3", "_blank"]);
+      for (const absent of ["about-update-download", "about-update-install", "about-update-retry", "about-update-manual", "update-progress"]) {
+        expect(within(area).queryByTestId(absent), absent).toBeNull();
+      }
+      // A manual check answers here only.
+      expect(screen.queryByTestId("update-prompt")).toBeNull();
+
+      fireEvent.click(within(area).getByTestId("about-update-check"));
+      const failure = await within(area).findByTestId("update-failure");
+      expect(failure.textContent).toContain("连不上 GitHub");
+      expect(failure.textContent).toContain("服务器没能从 GitHub 读到发布信息");
+      expect(within(failure).getByTestId("update-release-notes").textContent).toBe("查看升级说明");
+      expect(within(failure).queryByTestId("update-browser-download")).toBeNull();
+    });
+
+    it("keeps the automatic-check switch under the same device preference", async () => {
+      setup([{ body: { currentVersion: "0.9.2" } }]);
+      const toggle = (await screen.findByTestId("about-update-auto")) as HTMLInputElement;
+      expect(toggle.checked).toBe(true);
+      fireEvent.click(toggle);
+      expect(localStorage.getItem(AUTO_CHECK_KEY)).toBe("0");
+    });
+  });
+
+  describe("update card", () => {
+    function setup(answers: Answer[], me: object = ADMIN) {
+      const api = serverApi(answers, me);
+      const controller = new UpdateController();
+      renderApp(<DesktopIntegration updateController={controller} />, { mode: "server" });
+      return { ...api, controller };
+    }
+
+    it("raises the card on the automatic check, with text-only notes and the release page", async () => {
+      setup([{ body: NEWER }]);
+      const card = await screen.findByTestId("update-prompt");
+      expect(card.textContent).toContain("发现新版本");
+      expect(screen.getByTestId("update-version").textContent).toBe("v0.9.3");
+      expect(screen.getByTestId("update-notes").textContent).toContain("修复 <b>若干</b> 问题");
+      expect(card.querySelector("b")).toBeNull();
+      expect(screen.getByTestId("update-server-hint").textContent).toContain("请按部署说明在服务器上手动升级");
+      expect(screen.getByTestId("update-release-notes").getAttribute("href")).toBe("https://github.com/lifefindsitsway/Amber/releases/tag/v0.9.3");
+      expect(screen.getByTestId("update-backup-first").getAttribute("href")).toBe("/settings/backup");
+      for (const absent of ["update-download", "update-install", "update-retry", "update-progress"]) {
+        expect(within(card).queryByTestId(absent), absent).toBeNull();
+      }
+      fireEvent.click(screen.getByTestId("update-later"));
+      await waitFor(() => expect(screen.queryByTestId("update-prompt")).toBeNull());
+    });
+
+    it("stays silent when up to date or when the check fails", async () => {
+      for (const answer of [{ body: { currentVersion: "0.9.3" } }, UNREACHABLE]) {
+        const { controller, calls } = setup([answer]);
+        await waitFor(() => expect(calls.some((call) => call.path === "/api/system/update-check")).toBe(true));
+        await waitFor(() => expect(controller.getState().status).not.toBe("checking"));
+        expect(screen.queryByTestId("update-prompt")).toBeNull();
+        cleanup();
+      }
+    });
+
+    it("does not check while the switch is off, or before the administrator may use the app", async () => {
+      localStorage.setItem(AUTO_CHECK_KEY, "0");
+      const off = setup([{ body: NEWER }]);
+      await waitFor(() => expect(off.controller.isConfigured()).toBe(true));
+      cleanup();
+      localStorage.clear();
+      const pending = setup([{ body: NEWER }], { ...ADMIN, mustChangePassword: true });
+      await waitFor(() => expect(pending.calls.some((call) => call.path === "/api/auth/me")).toBe(true));
+      expect(pending.controller.isConfigured()).toBe(false);
+      expect(off.calls.some((call) => call.path === "/api/system/update-check")).toBe(false);
+      expect(pending.calls.some((call) => call.path === "/api/system/update-check")).toBe(false);
+    });
   });
 });

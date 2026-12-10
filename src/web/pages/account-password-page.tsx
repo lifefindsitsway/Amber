@@ -28,7 +28,6 @@ export function AccountPasswordPage() {
           <p className="mb-8 flex gap-2 text-sm" data-testid="password-page-account">
             <span className="text-muted">{t("auth.passwordPage.account")}</span>
             <span className="font-medium">{me.data.username ?? me.data.userId}</span>
-            <span className="text-muted">{t(`auth.passwordPage.roleValue.${me.data.role}`)}</span>
           </p>
           {changed ? (
             <Callout tone="success" density="compact" announce="status" className="mb-5">

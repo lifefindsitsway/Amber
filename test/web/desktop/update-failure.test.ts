@@ -32,6 +32,13 @@ describe("checkFailure", () => {
     });
     expect(checkFailure({ unexpected: true })).toEqual({ step: "check", kind: "other", detail: '{"unexpected":true}' });
   });
+
+  it("calls a server's unreachable feed unreachable, and keeps any other refusal of the backend", () => {
+    const refusal = (errorClass: AppError["class"], code: string): ApiError =>
+      new ApiError(errorClass === "forbidden" ? 403 : 422, { class: errorClass, code, retryDisposition: "never", userMessage: "说明" });
+    expect(checkFailure(refusal("source_unreachable", "source_unreachable"))).toEqual({ step: "check", kind: "unreachable", detail: "source_unreachable" });
+    expect(checkFailure(refusal("forbidden", "forbidden"))).toEqual({ step: "check", kind: "other", detail: "forbidden", code: "forbidden", userMessage: "说明" });
+  });
 });
 
 describe("installFailure", () => {

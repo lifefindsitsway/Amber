@@ -1,5 +1,5 @@
 import { lazy, Suspense, type ReactNode } from "react";
-import { BrowserRouter, Navigate, Route, Routes } from "react-router";
+import { BrowserRouter, Navigate, Route, Routes, useParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { AuthGate } from "./auth/auth-gate.tsx";
 import { DesktopIntegration } from "./desktop/desktop-integration.tsx";
@@ -20,7 +20,6 @@ const ContentPage = lazy(async () => ({ default: (await import("./pages/content/
 const SettingsPage = lazy(async () => ({ default: (await import("./pages/settings/settings-page.tsx")).SettingsPage }));
 const UsagePage = lazy(async () => ({ default: (await import("./pages/usage/usage-page.tsx")).UsagePage }));
 const AccountPasswordPage = lazy(async () => ({ default: (await import("./pages/account-password-page.tsx")).AccountPasswordPage }));
-const AdminPage = lazy(async () => ({ default: (await import("./pages/admin/admin-page.tsx")).AdminPage }));
 const LoginPage = lazy(async () => ({ default: (await import("./pages/login-page.tsx")).LoginPage }));
 const SetupPage = lazy(async () => ({ default: (await import("./pages/setup-page.tsx")).SetupPage }));
 
@@ -30,8 +29,9 @@ function Page(props: { children: ReactNode }) {
 
 /**
  * The app's routes: new page, library, collections, notes, trash, content page, settings,
- * AI usage, account, admin, setup and login. `/login` and `/setup` stand outside the authentication
- * boundary and the shell; everything else mounts only for an authenticated principal.
+ * AI usage, account, setup and login; the former `/admin/*` addresses lead into the settings.
+ * `/login` and `/setup` stand outside the authentication boundary and the shell; everything
+ * else mounts only for an authenticated principal.
  */
 export function AppRoutes() {
   return (
@@ -52,13 +52,31 @@ export function AppRoutes() {
           <Route path="settings/:section" element={<Page><SettingsPage /></Page>} />
           <Route path="usage" element={<Page><UsagePage /></Page>} />
           <Route path="account/password" element={<Page><AccountPasswordPage /></Page>} />
-          <Route path="admin" element={<Navigate to="/admin/users" replace />} />
-          <Route path="admin/:section" element={<Page><AdminPage /></Page>} />
+          <Route path="admin" element={<LegacyAdminRedirect />} />
+          <Route path="admin/:section" element={<LegacyAdminRedirect />} />
           <Route path="*" element={<NotFound />} />
         </Route>
       </Route>
     </Routes>
   );
+}
+
+/**
+ * Where the sections of the former administration page now live in the settings: the instance
+ * parameters at the concurrency block of the storage section, the allowlist and the credential
+ * reset in their own sections; everything else (user management, disk usage, the bare `/admin`)
+ * lands on the storage section.
+ */
+const LEGACY_ADMIN_TARGETS: Readonly<Record<string, string>> = {
+  instance: "/settings/storage#concurrency",
+  network: "/settings/network",
+  credentials: "/settings/credentials",
+};
+
+export function LegacyAdminRedirect() {
+  const { section } = useParams();
+  const target = (section !== undefined && Object.hasOwn(LEGACY_ADMIN_TARGETS, section) ? LEGACY_ADMIN_TARGETS[section] : undefined) ?? "/settings/storage";
+  return <Navigate to={target} replace />;
 }
 
 function NotFound() {

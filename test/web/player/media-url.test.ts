@@ -9,6 +9,7 @@ import {
   cacheHeight,
   cacheReaderOf,
   localPlayable,
+  mediaDownloadUrl,
   mediaUrlOf,
   playableCache,
   playableCaches,
@@ -114,6 +115,14 @@ describe("mediaUrlOf", () => {
   });
 });
 
+describe("cache downloads", () => {
+  it("downloads a cache the server keeps through its own route, the id escaped", () => {
+    const server = new ApiClient({ baseUrl: "" }, "server");
+    expect(mediaDownloadUrl("a1", server)).toBe("/api/media/a1/download");
+    expect(mediaDownloadUrl("a/1", server)).toBe("/api/media/a%2F1/download");
+  });
+});
+
 describe("local caches by run mode", () => {
   const video = (id: string, quality: string, overrides: Partial<MediaAssetDto> = {}) =>
     asset(id, { kind: "platform_cache", retentionPolicy: "evictable", quality, ...overrides });
@@ -123,15 +132,15 @@ describe("local caches by run mode", () => {
     expect([cacheReaderOf("server", false), cacheReaderOf("local", true), cacheReaderOf("local", false), cacheReaderOf(undefined, false)]).toEqual(["server", "desktop", "none", "none"]);
   });
 
-  it("offers the server's available video caches by quality, never an audio cache and never needing a local path", () => {
+  it("offers the server's available caches, video by quality before audio, never needing a local path", () => {
     const media = [video("sd", "720"), audio, video("hd", "1080"), video("gone", "2160", { availability: "evicted" })];
     expect(playableVideoCaches({ media }, "server").map((item) => item.id)).toEqual(["hd", "sd"]);
-    expect(playableCaches({ media }, "server").map((item) => item.id)).toEqual(["hd"]);
-    expect(allPlayableCaches({ media }, "server").map((item) => item.id)).toEqual(["hd", "sd"]);
+    expect(playableCaches({ media }, "server").map((item) => item.id)).toEqual(["hd", "m1"]);
+    expect(allPlayableCaches({ media }, "server").map((item) => item.id)).toEqual(["hd", "sd", "m1"]);
     expect(playableCache({ media }, "server")).toEqual({ asset: media[2], audioOnly: false });
-    // An audio cache alone is no local playback in the server mode, nor is it streamed.
-    expect(playableCache({ media: [audio] }, "server")).toBeUndefined();
-    expect(playbackAsset({ media: [audio] }, "server", false)).toBeUndefined();
+    // The server caches audio too: alone, it plays without a picture over /api/media.
+    expect(playableCache({ media: [audio] }, "server")).toEqual({ asset: audio, audioOnly: true });
+    expect(playbackAsset({ media: [audio] }, "server", false)?.id).toBe("m1");
     // The desktop reader still wants a local path; a plain browser on a local backend reads none.
     expect(playableCache({ media }, "desktop")).toBeUndefined();
     expect(playableCache({ media: [video("hd", "1080", { localPath: "/m/hd.mp4" })] }, "none")).toBeUndefined();

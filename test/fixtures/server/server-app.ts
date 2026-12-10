@@ -4,6 +4,7 @@ import { ServerAuthAdapter } from "../../../src/server/adapters/auth/server/inde
 import { SetupToken } from "../../../src/server/adapters/auth/server/setup-token.ts";
 import { buildApp } from "../../../src/server/app.ts";
 import { AuthService } from "../../../src/server/application/auth.ts";
+import { PasswordHashLimiter } from "../../../src/server/application/password-hash-limiter.ts";
 import type { PlatformQrLoginService } from "../../../src/server/application/platform-qr-login.ts";
 import { SessionRevocations } from "../../../src/server/application/session-revocations.ts";
 import { LoginRateLimiter } from "../../../src/server/api/login-rate-limit.ts";
@@ -44,6 +45,7 @@ export interface ServerApp {
 
 export async function createServerApp(
   options: {
+    /** An instance before its first-run setup: no account at all, and a setup token. */
     setupToken?: boolean;
     trustedProxyCidrs?: readonly string[];
     log?: { write(line: string): void };
@@ -52,6 +54,10 @@ export async function createServerApp(
   } = {},
 ): Promise<ServerApp> {
   const h = createHarness();
+  if (options.setupToken === true) {
+    // The harness's own users ("local", "bob") would count as the instance's account.
+    h.db.prepare("DELETE FROM user").run();
+  }
   const clock: Clock = { now: 1_800_000_000_000 };
   const now = (): number => clock.now;
   const revocations = new SessionRevocations();
@@ -59,7 +65,8 @@ export async function createServerApp(
   const setupToken = options.setupToken === true ? new SetupToken({ now }) : undefined;
   const auth = new AuthService({
     repository: h.repository,
-    hasher,
+    // Limited like the composed server's; fixture accounts are hashed directly.
+    hasher: new PasswordHashLimiter(hasher),
     revocations,
     ...(setupToken === undefined ? {} : { setupToken }),
     now,

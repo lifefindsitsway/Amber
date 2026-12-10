@@ -270,6 +270,50 @@ describe("ContentPage", () => {
     expect(screen.getByTestId("switch-player-local").textContent).toBe("本地缓存");
   });
 
+  it("caches and downloads in the server mode with the controls of the desktop client", async () => {
+    const hd = media("s1", { kind: "platform_cache", retentionPolicy: "evictable", displayName: "第一讲 [1080P].mp4", quality: "1080", qualityVerified: true });
+    mockApi({ ...contentRoutes(contentDetail({ media: [hd] })), ...INSPECT });
+    renderApp(<ContentPage />, { route: "/contents/c1", path: "/contents/:id", mode: "server" });
+    // 「下载」 stands where 「另存为」 is, with its icon: the browser downloads the server's file.
+    const download = await screen.findByTestId("save-cache");
+    expect(download.tagName).toBe("A");
+    expect(download.textContent).toBe("下载");
+    expect(download.getAttribute("href")).toBe("/api/media/s1/download");
+    expect(download.hasAttribute("download")).toBe(true);
+    expect(download.getAttribute("title")).toBe("视频 1080P：第一讲 [1080P].mp4");
+    expect(download.querySelector("svg")).not.toBeNull();
+    // The Bilibili note says what the server mode needs: a cache, not the client.
+    expect((await screen.findByTestId("bili-hint")).textContent).toBe("实时游标、字幕跟随与当前句：缓存视频后可用");
+    const cache = screen.getByTestId("cache-media") as HTMLButtonElement;
+    expect(cache.disabled).toBe(false);
+    expect(cache.hasAttribute("title")).toBe(false);
+    fireEvent.click(cache);
+    expect(await screen.findByRole("dialog", { name: "缓存本视频" })).toBeTruthy();
+  });
+
+  it("lists every cache to download in the server mode, and says how to get one when there is none", async () => {
+    const hd = media("s1", { kind: "platform_cache", retentionPolicy: "evictable", displayName: "第一讲 [1080P].mp4", quality: "1080", qualityVerified: true });
+    const audio = media("s2", { kind: "platform_cache", mimeType: "audio/mpeg", retentionPolicy: "evictable", displayName: "第一讲.mp3" });
+    mockApi(contentRoutes(contentDetail({ media: [hd, audio] })));
+    const { unmount } = renderApp(<ContentPage />, { route: "/contents/c1", path: "/contents/:id", mode: "server" });
+    fireEvent.keyDown(await screen.findByTestId("save-cache"), { key: "Enter" });
+    const menu = await screen.findByRole("menu");
+    expect(menu.getAttribute("aria-label")).toBe("选择要下载的缓存");
+    const links = within(menu).getAllByRole("menuitem");
+    expect(links.map((link) => [link.textContent, link.getAttribute("href")])).toEqual([
+      ["视频 1080P：第一讲 [1080P].mp4", "/api/media/s1/download"],
+      ["音频：第一讲.mp3", "/api/media/s2/download"],
+    ]);
+    unmount();
+
+    mockApi(contentRoutes());
+    renderApp(<ContentPage />, { route: "/contents/c1", path: "/contents/:id", mode: "server" });
+    const local = (await screen.findByTestId("switch-player-local")) as HTMLButtonElement;
+    expect(local.disabled).toBe(true);
+    expect(local.getAttribute("title")).toBe("缓存本视频后可切换到本地播放器");
+    expect(screen.queryByTestId("save-cache")).toBeNull();
+  });
+
   it("has no player switch for a local file, whose only player is the local one", async () => {
     mockApi(contentRoutes(contentDetail({ source: { kind: "local" }, media: [] })));
     renderApp(<ContentPage />, { route: "/contents/c1", path: "/contents/:id" });
@@ -285,6 +329,25 @@ describe("ContentPage", () => {
     expect(published.getAttribute("title")).toBe("发布时间：2024-05-17 21:25");
     const row = published.parentElement;
     expect([...(row?.children ?? [])].slice(0, 3).map((child) => child.textContent)).toEqual(["Bilibili", "2024-05-17", "10:00"]);
+  });
+
+  it("shows the publisher before the source badge, with the full name on hover and for screen readers", async () => {
+    mockApi(contentRoutes(contentDetail({ source: { kind: "bilibili", sourceUrl: "https://www.bilibili.com/video/BV1xx411c7mD", channelTitle: "  某个很长很长的发布者名字  " } })));
+    renderApp(<ContentPage />, { route: "/contents/c1", path: "/contents/:id" });
+    const channel = await screen.findByTestId("content-channel");
+    expect(channel.getAttribute("title")).toBe("发布者：某个很长很长的发布者名字");
+    expect(channel.className).toContain("min-w-0");
+    expect(within(channel).getByText("某个很长很长的发布者名字").className).toContain("truncate");
+    expect(channel.parentElement?.firstElementChild).toBe(channel);
+    expect(channel.nextElementSibling?.textContent).toBe("Bilibili");
+    expect(within(channel).getByText("发布者：某个很长很长的发布者名字").className).toContain("sr-only");
+  });
+
+  it("shows no publisher when the platform gave none or only blanks", async () => {
+    mockApi(contentRoutes(contentDetail({ source: { kind: "bilibili", sourceUrl: "https://www.bilibili.com/video/BV1xx411c7mD", channelTitle: "   " } })));
+    renderApp(<ContentPage />, { route: "/contents/c1", path: "/contents/:id" });
+    await screen.findByTestId("content-title");
+    expect(screen.queryByTestId("content-channel")).toBeNull();
   });
 
   it("leaves the publish date out when the Content has none", async () => {
@@ -1589,48 +1652,64 @@ describe("ContentPage remembered position", () => {
   });
 });
 
-describe("ContentPage for a platform without an online player", () => {
+describe("ContentPage for a platform played through the relay", () => {
   const XHS_URL = "https://www.xiaohongshu.com/explore/64f0c0ffee0000000000abcd?xsec_token=TESTONLY_token1";
   const DOUYIN_URL = "https://www.douyin.com/video/7300000000000000001";
   const XIAOHONGSHU = contentDetail({ source: { kind: "xiaohongshu", platformContentId: "64f0c0ffee0000000000abcd", sourceUrl: XHS_URL } });
   const DOUYIN = contentDetail({ source: { kind: "douyin", platformContentId: "7300000000000000001", sourceUrl: DOUYIN_URL } });
+  const SESSION = { url: "/api/contents/c1/stream?play=01J00000000000000000PLAY01", playId: "01J00000000000000000PLAY01", height: 1080, totalBytes: 1_000_000 };
 
-  /** Nothing in the page plays online: no iframe, no 「在线 | 本地缓存」 switch, in the row or the "⋯" menu. */
-  async function expectNoOnlinePlayer(): Promise<void> {
-    expect(document.querySelector("iframe")).toBeNull();
-    expect(screen.queryByTestId("switch-player")).toBeNull();
-    expect(document.querySelector("[data-toolbar-item='switch-player']")).toBeNull();
-    expect(screen.queryByTestId("player-unavailable")).toBeNull();
-    fireEvent.keyDown(screen.getByRole("button", { name: "更多操作" }), { key: "Enter" });
-    await screen.findByRole("menu");
-    expect(screen.queryByTestId("overflow-switch-player-online")).toBeNull();
-    expect(screen.queryByTestId("overflow-switch-player-local")).toBeNull();
-    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
-  }
+  beforeEach(() => {
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(() => Promise.resolve());
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => undefined);
+  });
+  afterEach(() => vi.restoreAllMocks());
 
-  it("shows the panel for Xiaohongshu in the server mode, with the expiry note and caching greyed out", async () => {
-    mockApi(contentRoutes(XIAOHONGSHU));
+  const sessionCalls = (calls: Array<{ method: string; path: string }>) => calls.filter((call) => call.method === "POST" && call.path === "/api/contents/c1/stream-session");
+
+  it("stands the cover in for the player and asks the platform for nothing until the user plays", async () => {
+    const { calls } = mockApi({ ...contentRoutes(XIAOHONGSHU), "POST /api/contents/c1/stream-session": { body: SESSION } });
     renderApp(<ContentPage />, { route: "/contents/c1", path: "/contents/:id" });
-    const panel = await screen.findByTestId("player-no-online");
-    expect(within(panel).getByTestId("player-no-online-reason").textContent).toBe("小红书的视频不能在 Amber 里在线播放");
-    expect(within(panel).getByRole("link", { name: "在原平台打开" }).getAttribute("href")).toBe(XHS_URL);
-    const cache = within(panel).getByRole("button", { name: "缓存后播放" }) as HTMLButtonElement;
-    expect(cache.disabled).toBe(true);
-    expect(within(panel).getByTestId("player-cache-client-only").textContent).toBe("缓存后播放只在 Amber 客户端中可用");
-    expect(within(panel).getByTestId("player-link-may-expire").textContent).toBe("来源链接里的访问参数会过期，打不开时请在平台里重新分享");
-    // The toolbar's cache entry stays client-only, as for every platform.
-    expect((screen.getByTestId("cache-media") as HTMLButtonElement).disabled).toBe(true);
-    await expectNoOnlinePlayer();
+    const play = await screen.findByTestId("player-stream-idle");
+    expect(document.querySelector("iframe")).toBeNull();
+    expect(screen.queryByTestId("player-no-online")).toBeNull();
+    // 「在线 | 本地缓存」 as for a Bilibili video, the online half pressed.
+    await waitFor(() => expect(screen.getByTestId("switch-player-online").getAttribute("aria-pressed")).toBe("true"));
+    await screen.findByTestId("summary-body");
+    expect(sessionCalls(calls)).toHaveLength(0);
+    fireEvent.click(play);
+    const player = await screen.findByTestId("player-local");
+    expect(player.querySelector("video")?.getAttribute("src")).toBe(SESSION.url);
+    expect(sessionCalls(calls)).toHaveLength(1);
   });
 
-  it("shows the panel for Douyin without the expiry note", async () => {
-    mockApi(contentRoutes(DOUYIN));
+  it("connects from a citation in the summary and starts there", async () => {
+    const { calls } = mockApi({ ...contentRoutes(DOUYIN), "POST /api/contents/c1/stream-session": { body: SESSION } });
     renderApp(<ContentPage />, { route: "/contents/c1", path: "/contents/:id" });
-    const panel = await screen.findByTestId("player-no-online");
-    expect(within(panel).getByTestId("player-no-online-reason").textContent).toBe("抖音的视频不能在 Amber 里在线播放");
-    expect(within(panel).getByRole("link", { name: "在原平台打开" }).getAttribute("href")).toBe(DOUYIN_URL);
-    expect(within(panel).queryByTestId("player-link-may-expire")).toBeNull();
-    await expectNoOnlinePlayer();
+    await screen.findByTestId("player-stream-idle");
+    const body = await screen.findByTestId("summary-body");
+    const citation = await waitFor(() => {
+      const button = body.querySelector(`[data-citation='${CITED_SEGMENT_ID}']`);
+      expect(button?.textContent).toBe("1:15");
+      return button as HTMLElement;
+    });
+    fireEvent.click(citation);
+    const video = (await screen.findByTestId("player-local")).querySelector("video") as HTMLVideoElement;
+    expect(video.currentTime).toBe(75);
+    expect(sessionCalls(calls)).toHaveLength(1);
+  });
+
+  it("says the link expired when the session cannot be opened for it", async () => {
+    mockApi({
+      ...contentRoutes(XIAOHONGSHU),
+      "POST /api/contents/c1/stream-session": { status: 400, body: { error: { class: "invalid_request", code: "invalid_request.link_expired", retryDisposition: "never", userMessage: "" } } },
+    });
+    renderApp(<ContentPage />, { route: "/contents/c1", path: "/contents/:id" });
+    fireEvent.click(await screen.findByTestId("player-stream-idle"));
+    const panel = await screen.findByTestId("player-stream-failed");
+    expect(within(panel).getByTestId("player-failed-note").textContent).toBe("来源链接里的访问参数会过期，打不开时请在平台里重新分享");
+    expect(within(panel).getByRole("link", { name: "在原平台打开" }).getAttribute("href")).toBe(XHS_URL);
+    expect(within(panel).getByTestId("player-stream-retry")).toBeTruthy();
   });
 
   describe("in the desktop client", () => {
@@ -1638,26 +1717,49 @@ describe("ContentPage for a platform without an online player", () => {
       fakeShell.desktop = true;
     });
 
-    it("opens the cache dialog from the panel", async () => {
-      mockApi({ ...contentRoutes(DOUYIN), ...INSPECT });
+    it("opens the cache dialog from the failure panel", async () => {
+      mockApi({
+        ...contentRoutes(DOUYIN),
+        ...INSPECT,
+        "POST /api/contents/c1/stream-session": { status: 400, body: { error: { class: "invalid_request", code: "invalid_request.online_stream_unavailable", retryDisposition: "never", userMessage: "这个视频暂时无法在线播放，可以缓存后播放" } } },
+      });
       renderApp(<ContentPage />, { route: "/contents/c1", path: "/contents/:id" });
-      const panel = await screen.findByTestId("player-no-online");
-      // Whether this is the desktop client is known a moment after the first render.
-      await waitFor(() => expect((within(panel).getByRole("button", { name: "缓存后播放" }) as HTMLButtonElement).disabled).toBe(false));
-      expect(within(panel).queryByTestId("player-cache-client-only")).toBeNull();
-      const cache = within(panel).getByRole("button", { name: "缓存后播放" });
-      fireEvent.click(cache);
+      fireEvent.click(await screen.findByTestId("player-stream-idle"));
+      const panel = await screen.findByTestId("player-stream-failed");
+      await waitFor(() => expect((within(panel).getByTestId("player-cache") as HTMLButtonElement).disabled).toBe(false));
+      fireEvent.click(within(panel).getByTestId("player-cache"));
       expect(await screen.findByRole("dialog", { name: "缓存本视频" })).toBeTruthy();
     });
 
-    it("plays a cached copy in the local player straight away, with no switch to the online player", async () => {
+    it("plays a cached copy straight away, and switches to the online stream and back keeping the position", async () => {
       for (const detail of [{ ...XIAOHONGSHU, media: [VIDEO_CACHE] }, { ...DOUYIN, media: [VIDEO_CACHE] }]) {
-        mockApi(contentRoutes(detail));
+        const { calls } = mockApi({ ...contentRoutes(detail), "POST /api/contents/c1/stream-session": { body: SESSION } });
         const { unmount } = renderApp(<ContentPage />, { route: "/contents/c1", path: "/contents/:id" });
         const player = await screen.findByTestId("player-local");
-        expect(player.querySelector("video")?.getAttribute("src")).toBe(`asset://localhost/${encodeURIComponent(VIDEO_CACHE.localPath as string)}`);
-        expect(screen.queryByTestId("player-no-online")).toBeNull();
-        await expectNoOnlinePlayer();
+        const cached = player.querySelector("video") as HTMLVideoElement;
+        expect(cached.getAttribute("src")).toBe(`asset://localhost/${encodeURIComponent(VIDEO_CACHE.localPath as string)}`);
+        await waitFor(() => expect(screen.getByTestId("switch-player-local").getAttribute("aria-pressed")).toBe("true"));
+        cached.currentTime = 200;
+        fireEvent.timeUpdate(cached);
+        fireEvent.click(screen.getByTestId("switch-player-online"));
+        fireEvent.click(await screen.findByTestId("player-stream-idle"));
+        const streamed = await waitFor(() => {
+          const element = screen.getByTestId("player-local").querySelector("video") as HTMLVideoElement;
+          expect(element.getAttribute("src")).toBe(SESSION.url);
+          return element;
+        });
+        expect(streamed.currentTime).toBe(200);
+        await waitFor(() => expect(screen.getByTestId("switch-player-online").getAttribute("aria-pressed")).toBe("true"));
+        streamed.currentTime = 260;
+        fireEvent.timeUpdate(streamed);
+        fireEvent.click(screen.getByTestId("switch-player-local"));
+        const back = await waitFor(() => {
+          const element = screen.getByTestId("player-local").querySelector("video") as HTMLVideoElement;
+          expect(element.getAttribute("src")).not.toBe(SESSION.url);
+          return element;
+        });
+        expect(back.currentTime).toBe(260);
+        expect(sessionCalls(calls)).toHaveLength(1);
         unmount();
       }
     });

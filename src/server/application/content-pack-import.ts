@@ -39,12 +39,9 @@ import type { Logger } from "../ports/logger.ts";
 import type { Repository } from "../ports/repository.ts";
 import type { ContentPackEngine, PackImportMediaPlan, PackPreviewState, PlacedPackMedia, PreparedPackContent, PreparedPackImport } from "./content-pack-engine.ts";
 import { readableFileSize } from "./local-file-access.ts";
-import { type OpenPackFile, PackJobSlots, packWorkPaths, quotaShortfall, writeRecord } from "./content-pack-jobs.ts";
+import { type OpenPackFile, PackJobSlots, packWorkPaths, UPLOAD_DISK_CHECK_BYTES, writeRecord } from "./content-pack-jobs.ts";
 import { journalSchema, settleJournal, type ImportJournal, type JournalFile } from "./content-pack-journal.ts";
-import type { StorageQuota } from "./storage-quota.ts";
 
-/** How often an upload checks the data volume's watermark while it streams. */
-const UPLOAD_DISK_CHECK_BYTES = 64 * 1024 * 1024;
 /** The uploaded pack inside its job directory. */
 const UPLOADED_PACK_FILE = "upload.bin";
 /** Suffix of a staged original beside its final place. */
@@ -81,8 +78,6 @@ export interface ContentPackImportServiceOptions {
   workDir: string;
   disk: DiskUsageProbe;
   settings: InstanceSettingsSource;
-  /** Server mode: per-user storage limits, applied to the upload and to originals placed in managed storage. */
-  quota?: StorageQuota;
   /** Shared with the export service: one content pack job per user. */
   slots?: PackJobSlots;
   now?: () => number;
@@ -300,8 +295,8 @@ export class ContentPackImportService {
 
   /**
    * Server mode: streams the uploaded body into the job's staging area, then previews it.
-   * The body is never held in memory; it counts against the user's storage limit while it
-   * streams and stops at the disk watermark. An interrupted upload leaves nothing behind.
+   * The body is never held in memory; it stops at the disk watermark, checked again every
+   * `UPLOAD_DISK_CHECK_BYTES` while it streams. An interrupted upload leaves nothing behind.
    */
   async startFromUpload(principal: RequestPrincipal, fileName: string | undefined, body: AsyncIterable<Uint8Array>, signal: AbortSignal): Promise<ContentPackJobAcceptedDto> {
     this.checkReady();
@@ -316,16 +311,13 @@ export class ContentPackImportService {
     signal.addEventListener("abort", aborted, { once: true });
     if (signal.aborted) aborted();
     const receiving = (async () => {
-      let reservation: Awaited<ReturnType<StorageQuota["begin"]>>;
       try {
-        reservation = await this.options.quota?.begin(owner);
         await mkdir(dir, { recursive: true });
-        await this.receive(job, reservation === undefined ? body : reservation.meter(body));
+        await this.receive(job, body);
       } catch (error) {
         await this.endWithFailure(job, error);
         throw error;
       } finally {
-        reservation?.release();
         signal.removeEventListener("abort", aborted);
       }
     })();
@@ -360,7 +352,7 @@ export class ContentPackImportService {
    * Accepts the user's decisions and starts the import. Checked first, nothing changed
    * when any fails: the job waits for decisions, the originals directory grant (local mode),
    * the engine's preparation, the cache gate's shared lease, and the space the files need
-   * (disk watermark, storage limit, cache volume, originals volume).
+   * (disk watermark, cache volume, originals volume).
    */
   async commit(principal: RequestPrincipal, jobId: string, input: ContentPackImportDecisions): Promise<ContentPackImportJobDto> {
     const job = this.owned(principal, jobId);
@@ -684,11 +676,6 @@ export class ContentPackImportService {
     if (managed > 0) {
       const low = await diskLowAfterWriting(this.options.disk, settings, managed);
       if (low !== undefined) throw new AmberError(low, "not enough space for the carried originals");
-      const quota = this.options.quota;
-      if (quota !== undefined) {
-        const shortfall = quotaShortfall(await quota.usage(principal), managed);
-        if (shortfall !== undefined) throw shortfall;
-      }
     }
     const cache = bytesOf("platform_cache");
     if (cache > 0) {

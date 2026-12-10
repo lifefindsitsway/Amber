@@ -1,27 +1,33 @@
-import { useCallback, useEffect, useId, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { platformCapabilities } from "../../shared/platforms.ts";
 import type { Platform } from "../../shared/enums.ts";
-import { Button, FOCUS_RING } from "../ui/button.tsx";
+import { Button } from "../ui/button.tsx";
 import { InlineNote, NOTE_TEXT_CLASS } from "../ui/notice.tsx";
 import { BilibiliPlayer } from "./bilibili-player.tsx";
 import { isEmbedded, type PlayerSource } from "./capabilities.ts";
 import type { AdvanceResult, LoopCollectionChoice } from "./list-loop.ts";
 import { LocalPlayer } from "./local-player.tsx";
 import type { PlayerExtensions } from "./player-extensions.ts";
+import { FailedPlayer, OPEN_ORIGINAL_CLASS } from "./player-panels.tsx";
 import type { QualitySource } from "./player-menus.tsx";
 import type { ChapterEntry } from "./seek-bar.tsx";
+import { StreamPlayer, type StreamSessionMemory } from "./stream-player.tsx";
 import type { SubtitleTrackModel } from "./subtitle-overlay.tsx";
 import { YoutubePlayer } from "./youtube-player.tsx";
 
-/** Which player is on screen: the platform iframe, the `<video>` player, or neither. */
-export type ActivePlayer = "iframe" | "local" | "none";
+/**
+ * Which player is on screen: the platform iframe, the `<video>` player on a local file or cache
+ * (`local`) or on the relayed online stream (`stream`), or neither (also an online stream not
+ * connected yet).
+ */
+export type ActivePlayer = "iframe" | "stream" | "local" | "none";
 
 /**
  * Picks the player for a source and handles iframe failure: a platform video
  * plays in its iframe, or in the `<video>` player when the user switched to its cached copy
  * (`preferLocal`); when the iframe fails, a cached copy (`localSrc`) plays instead,
- * otherwise the user can cache it (`onCache`, desktop client only) or open the original
+ * otherwise the user can cache it (`onCache`, where this run can cache) or open the original
  * page. A local file plays only when a media URL is available; `localHint` says why not.
  * A platform without an embeddable player plays its cached copy as soon as there is one;
  * until then a panel says why nothing plays and offers the original page and caching.
@@ -36,6 +42,11 @@ export type ActivePlayer = "iframe" | "local" | "none";
  * file `localSrc` plays; the page gives them only while a video cache plays, and they never
  * reach an audio-only file. `ratioScope` lets the `<video>` player remember the aspect ratio
  * of each file it plays.
+ *
+ * A relayed online stream (`stream`) plays a cached copy when there is one, as a platform
+ * without an online player does, unless the user chose 「在线」 (`preferOnline`); otherwise the
+ * stream player shows the cover of `streamContent` until the user asks to play. When the stream
+ * fails, a cached copy plays instead, as after an iframe failure.
  */
 export function PlayerView(props: {
   source: PlayerSource;
@@ -58,18 +69,51 @@ export function PlayerView(props: {
   /** Features drawn on and added to the `<video>` player; the platform iframes take none. */
   extensions?: PlayerExtensions | undefined;
   ratioScope?: { userId: string; contentId: string } | undefined;
+  /** The user picked 「在线」 for a relayed stream, so its cached copy no longer plays first. */
+  preferOnline?: boolean | undefined;
+  /** The Content a relayed stream plays: its id opens the play session, its cover stands in before. */
+  streamContent?: { id: string; coverUrl?: string | undefined; coverImageVersion?: number | undefined } | undefined;
+  /** The page's last play session, so coming back to 「在线」 plays on instead of showing the cover. */
+  streamMemory?: StreamSessionMemory | undefined;
 }) {
   const { t } = useTranslation();
   const [failed, setFailed] = useState(false);
+  const [streaming, setStreaming] = useState(false);
   const onFailure = useCallback(() => setFailed(true), []);
   const { source, onActiveChange } = props;
   const embedded = isEmbedded(source);
   const cacheOnly = source.kind === "no_online_player";
-  const local = props.localSrc !== undefined && (source.kind === "local" || cacheOnly || failed || props.preferLocal === true);
-  const active: ActivePlayer = local ? "local" : embedded && !failed ? "iframe" : "none";
+  const streamCacheFirst = source.kind === "stream" && props.preferOnline !== true;
+  const local = props.localSrc !== undefined && (source.kind === "local" || cacheOnly || streamCacheFirst || failed || props.preferLocal === true);
+  const stream = !local && source.kind === "stream" && props.streamContent !== undefined;
+  const active: ActivePlayer = local ? "local" : embedded && !failed ? "iframe" : stream && streaming ? "stream" : "none";
 
   useEffect(() => setFailed(false), [props.onlineAttempt]);
   useEffect(() => onActiveChange?.(active), [active, onActiveChange]);
+
+  if (stream && source.kind === "stream" && props.streamContent !== undefined) {
+    return (
+      <StreamPlayer
+        contentId={props.streamContent.id}
+        platform={source.platform}
+        coverUrl={props.streamContent.coverUrl}
+        coverVersion={props.streamContent.coverImageVersion}
+        originalUrl={source.originalUrl}
+        onCache={props.onCache}
+        onlineAttempt={props.onlineAttempt}
+        onActiveChange={setStreaming}
+        onFailure={onFailure}
+        below={(playing) => props.renderBelow?.(playing ? "stream" : "none")}
+        chapters={props.chapters}
+        onEndedAdvance={props.onEndedAdvance}
+        loopCollection={props.loopCollection}
+        subtitles={props.subtitles}
+        extensions={props.extensions}
+        ratioScope={props.ratioScope}
+        memory={props.streamMemory}
+      />
+    );
+  }
 
   let player: ReactNode;
   if (local && props.localSrc !== undefined) {
@@ -129,44 +173,14 @@ export function PlayerView(props: {
   );
 }
 
-/** The iframe failed and no cached copy plays: offer caching (desktop client) or the original page. */
-function FailedPlayer(props: { originalUrl?: string; onCache?: () => void }) {
-  const { t } = useTranslation();
-  return (
-    <div className="flex aspect-video w-full flex-col items-center justify-center gap-3 rounded-md bg-sunken p-4 text-center text-sm" data-testid="player-failed">
-      <p>{t("contentView.player.failed")}</p>
-      <div className="flex gap-2">
-        {props.onCache === undefined ? (
-          <Button size="sm" disabled title={t("contentView.player.clientOnly")}>
-            {t("contentView.player.cacheToPlay")}
-          </Button>
-        ) : (
-          <Button size="sm" onClick={props.onCache} data-testid="player-cache">
-            {t("contentView.player.cacheToPlay")}
-          </Button>
-        )}
-        {props.originalUrl === undefined ? null : (
-          <a className={OPEN_ORIGINAL_CLASS} href={props.originalUrl} target="_blank" rel="noopener noreferrer">
-            {t("contentView.player.openOriginal")}
-          </a>
-        )}
-      </div>
-    </div>
-  );
-}
-
-const OPEN_ORIGINAL_CLASS = `inline-flex h-7 items-center rounded-md border border-line bg-surface px-2 text-xs font-medium transition duration-150 motion-reduce:transition-none hover:bg-sunken ${FOCUS_RING}`;
-
 /**
- * Stands where the player would be for a platform that offers no embeddable player and a
- * Content with no playable cache yet, so the column never shows an empty black box. Caching
- * exists only in the desktop client (`onCache`); elsewhere the button stays greyed and the
- * reason is written out, not left to a hover tooltip. A platform whose links carry an expiring
- * access parameter warns that the original page may no longer open.
+ * Stands where the player would be for a platform that offers no embeddable player and no
+ * relay, and a Content with no playable cache yet, so the column never shows an empty black
+ * box. A platform whose links carry an expiring access parameter warns that the original page
+ * may no longer open.
  */
 function NoOnlinePlayer(props: { platform: Platform; originalUrl?: string; onCache?: () => void }) {
   const { t } = useTranslation();
-  const noteId = useId();
   const name = t(`common.source.${props.platform}`);
   return (
     <div
@@ -183,7 +197,7 @@ function NoOnlinePlayer(props: { platform: Platform; originalUrl?: string; onCac
           </a>
         )}
         {props.onCache === undefined ? (
-          <Button size="sm" disabled aria-describedby={noteId} data-testid="player-cache">
+          <Button size="sm" disabled title={t("contentView.player.clientOnly")} data-testid="player-cache">
             {t("contentView.player.cacheToPlay")}
           </Button>
         ) : (
@@ -192,11 +206,6 @@ function NoOnlinePlayer(props: { platform: Platform; originalUrl?: string; onCac
           </Button>
         )}
       </div>
-      {props.onCache === undefined ? (
-        <p id={noteId} className={`max-w-prose ${NOTE_TEXT_CLASS}`} data-testid="player-cache-client-only">
-          {t("contentView.player.noOnlinePlayer.cacheClientOnly")}
-        </p>
-      ) : null}
       {platformCapabilities(props.platform).linkMayExpire ? (
         <p className={`max-w-prose ${NOTE_TEXT_CLASS}`} data-testid="player-link-may-expire">
           {t("contentView.player.noOnlinePlayer.linkMayExpire")}

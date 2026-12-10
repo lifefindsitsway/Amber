@@ -2,8 +2,9 @@ import { createReadStream } from "node:fs";
 import { mkdir, readdir, rm, rmdir, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { CACHE_DIR_NAME } from "../../../shared/app-identity.ts";
-import type { AtomicWriteSource, FileStore, StoredFile, WriteAtomicOptions } from "../../ports/file-store.ts";
+import type { AtomicWriteSource, FileStore, OpenedFile, StoredFile, WriteAtomicOptions } from "../../ports/file-store.ts";
 import { hashFile, isNotFound, PARTIAL_SUFFIX, writeAtomically } from "./atomic-write.ts";
+import { openForRead } from "./open-file.ts";
 import { dataDirDiskUsage, type DataDirDiskUsageOptions } from "./disk-usage.ts";
 
 /** Ref segments are ids and fixed names; anything else (separators, `..`, drive letters) is rejected. */
@@ -53,6 +54,10 @@ export class LocalFileStore implements FileStore {
       }
       throw error;
     }
+  }
+
+  open(ref: string): Promise<OpenedFile | null> {
+    return openForRead(this.pathOf(ref));
   }
 
   async digest(ref: string): Promise<string | null> {

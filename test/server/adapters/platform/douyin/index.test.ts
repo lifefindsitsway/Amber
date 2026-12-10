@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { DouyinAdapter } from "../../../../../src/server/adapters/platform/douyin/index.ts";
 import type { PlatformDownloadRequest, PlatformMediaDownload } from "../../../../../src/server/adapters/platform/download.ts";
 import { amberError, isAmberError } from "../../../../../src/server/domain/errors.ts";
-import { OutboundHttpError } from "../../../../../src/server/ports/outbound-http.ts";
+import { OutboundHttpError, type OutboundRequest } from "../../../../../src/server/ports/outbound-http.ts";
 import { COLLECTION_PREVIEW_ITEMS_MAX, DOUYIN_BLOCK_COOLDOWN_MS, PLATFORM_JSON_MAX_BYTES } from "../../../../../src/shared/defaults.ts";
 import { apiParams, fakeDouyin, mixPage, videoDetail, type FakeDouyin } from "../../../../fixtures/platform/douyin/fake-platform.ts";
 import { signal } from "../../../../fixtures/platform/scripted-io.ts";
@@ -634,5 +634,52 @@ describe("secrets stay out of errors and logs", () => {
         spy.mockRestore();
       }
     }
+  });
+});
+
+describe("DouyinAdapter online stream", () => {
+  /** An adapter over its own fake (not checked against the API-only hosts), whose media hosts answer `media`. */
+  function online(media: (request: OutboundRequest) => { status?: number; headers?: Record<string, string>; body?: string }) {
+    const fake = fakeDouyin();
+    const api = fake.http.handler;
+    fake.http.handler = (request) => (new URL(request.url).hostname.endsWith(".douyinvod.com") ? media(request) : api(request));
+    return { fake, adapter: new DouyinAdapter({ http: fake.http }) };
+  }
+  const declared = () => {
+    const gears = ((videoDetail().aweme_detail as Record<string, unknown>)["video"] as Record<string, unknown>)["bit_rate"] as Array<Record<string, unknown>>;
+    const gear = gears.find((entry) => entry["gear_name"] === "normal_1080_0" && entry["format"] === "mp4") as Record<string, unknown>;
+    return (gear["play_addr"] as Record<string, unknown>)["data_size"] as number;
+  };
+
+  it("pins the 1080 combined H.264 stream with a one-byte probe, with the Referer and without a cookie", async () => {
+    const total = declared();
+    const { fake, adapter } = online(() => ({ status: 206, headers: { "content-type": "video/mp4", "content-range": `bytes 0-0/${total}`, "content-length": "1" }, body: "x" }));
+    const media = await adapter.resolveRelayedStream(REF, undefined, signal());
+    expect(media).toMatchObject({ height: 1080, totalBytes: total, mimeType: "video/mp4" });
+    expect(Object.keys(media.handle)).toEqual([]);
+    const probes = fake.http.requests.filter((request) => new URL(request.url).hostname.endsWith(".douyinvod.com"));
+    expect(probes).toHaveLength(1);
+    const [probe] = probes;
+    expect(new URL(probe?.url ?? "").pathname).toContain("/normal_1080_0-mp4/");
+    expect(probe?.headers).toMatchObject({ Range: "bytes=0-0", "Accept-Encoding": "identity", Referer: "https://www.douyin.com/" });
+    expect(Object.keys(probe?.headers ?? {}).map((name) => name.toLowerCase())).not.toContain("cookie");
+    expect(probe).toMatchObject({ publicOnly: true, redirect: "manual", trustedHosts: TRUSTED });
+  });
+
+  it("answers online_stream_unavailable, without a media request, when no stream fits", async () => {
+    const { fake, adapter } = online(() => ({ status: 500 }));
+    fake.detail = () => ({
+      body: detailWith((_detail, video) => {
+        video["bit_rate"] = (video["bit_rate"] as Array<Record<string, unknown>>).filter((entry) => entry["is_h265"] === 1 || entry["format"] === "dash" || entry["gear_name"] === "normal_1080_0");
+        for (const entry of video["bit_rate"] as Array<Record<string, unknown>>) {
+          if (entry["gear_name"] === "normal_1080_0") {
+            (entry["play_addr"] as Record<string, unknown>)["height"] = 2160;
+            (entry["play_addr"] as Record<string, unknown>)["width"] = 3840;
+          }
+        }
+      }),
+    });
+    expect(await codeOf(adapter.resolveRelayedStream(REF, undefined, signal()))).toBe("invalid_request.online_stream_unavailable");
+    expect(fake.http.requests.some((request) => new URL(request.url).hostname.endsWith(".douyinvod.com"))).toBe(false);
   });
 });

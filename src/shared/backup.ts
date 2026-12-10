@@ -8,19 +8,25 @@ import { trackPrefSchema } from "./subtitle-prefs.ts";
 import { subtitleAppearanceSchema, subtitlePlacementSchema } from "./subtitle-style.ts";
 
 /**
- * The client backup format `amber-backup-v1`: an uncompressed tar whose first
+ * The backup format `amber-backup-v1`: an uncompressed tar whose first
  * entry is `header.json`, then `database.sqlite`, the originals, the cache files, and last
  * `manifest.json`. The header fixes what the archive contains before any file is copied;
- * the manifest only adds the hashes of what was actually written.
+ * the manifest only adds the hashes of what was actually written. Its `mode` names the run
+ * mode that wrote it, and only that mode restores it: the originals are the user's own files
+ * in the desktop client (`external_local`) and uploads inside the data directory on a server
+ * (`managed_upload`).
  */
 
 export { BACKUP_FILE_EXTENSION, RESTORED_ORIGINALS_DIR_PREFIX } from "./backup-names.ts";
 
 export const BACKUP_FORMAT_VERSION = 1;
+/** The run modes a backup can come from. */
+export const BACKUP_MODES = ["local", "server"] as const;
+export type BackupMode = (typeof BACKUP_MODES)[number];
 export const BACKUP_HEADER_ENTRY = "header.json";
 export const BACKUP_DATABASE_ENTRY = "database.sqlite";
 export const BACKUP_MANIFEST_ENTRY = "manifest.json";
-/** Archive directory of `external_local` originals: `originals/<assetId>[.<ext>]`. */
+/** Archive directory of the originals (`external_local` or `managed_upload`): `originals/<assetId>[.<ext>]`. */
 export const BACKUP_ORIGINALS_DIR = "originals";
 /** Archive directory of `platform_cache` files: `media/<cache file name>`, the name they keep on restore. */
 export const BACKUP_CACHE_DIR = "media";
@@ -68,7 +74,7 @@ export const sha256HexSchema = z.string().regex(/^[0-9a-f]{64}$/u);
 export const backupHeaderSchema = z
   .object({
     formatVersion: z.literal(BACKUP_FORMAT_VERSION),
-    mode: z.literal("local"),
+    mode: z.enum(BACKUP_MODES),
     amberVersion: z.string().min(1).max(64),
     schemaVersion: z.number().int().positive(),
     createdAt: z.number().int().positive(),

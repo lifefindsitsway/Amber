@@ -1,12 +1,12 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { UPLOAD_DISK_CHECK_BYTES } from "../../../src/server/application/content-pack-jobs.ts";
 import { LocalImportService, type UploadPart } from "../../../src/server/application/local-import.ts";
 import { isAmberError } from "../../../src/server/domain/errors.ts";
 import { FairSemaphore } from "../../../src/server/pipeline/fair-semaphore.ts";
 import type { LocalMediaIngest } from "../../../src/server/ports/local-media-ingest.ts";
 import { mediaFixtures } from "../../fixtures/media/index.ts";
-import { BYTES_PER_GB } from "../../../src/shared/units.ts";
 import { builtinPromptRefs, BOB, LOCAL, taskOf } from "../../fixtures/pipeline/harness.ts";
 import { createMediaStack, type MediaStack, type MediaStackOptions } from "../../fixtures/pipeline/media-stack.ts";
 import { countRows, tempDataDir } from "../../tools/sqlite.ts";
@@ -255,51 +255,41 @@ describe("heavy-job governor", () => {
   });
 });
 
-describe("storage quota", () => {
-  const limitOf = (s: MediaStack, bytes: number) =>
-    s.h.db.prepare("UPDATE user SET storage_limit_gb = ? WHERE id = ?").run(bytes / BYTES_PER_GB, BOB.userId);
-
-  it("aborts an upload as soon as its bytes cross the owner's limit and leaves nothing behind", async () => {
+describe("disk watermark during an upload", () => {
+  it("re-checks every UPLOAD_DISK_CHECK_BYTES and aborts with disk_low once the watermark is crossed, leaving nothing behind", async () => {
     const s = stack();
-    const data = fixtureBytes("withAudio");
-    limitOf(s, data.length - 1);
-    const error = await failure(s.localImport.upload(BOB, partsOf(file("file", data))));
-    expect(error).toMatchObject({ class: "storage_quota_exceeded", code: "storage_quota_exceeded" });
+    const chunk = Buffer.alloc(1024 * 1024);
+    let sent = 0;
+    async function* large(): AsyncIterable<Uint8Array> {
+      yield fixtureBytes("withAudio");
+      // Another writer fills the volume while this upload streams.
+      s.h.disk.low();
+      while (sent < 2 * UPLOAD_DISK_CHECK_BYTES) {
+        sent += chunk.length;
+        yield chunk;
+      }
+    }
+    const error = await failure(s.localImport.upload(BOB, partsOf({ kind: "file", name: "file", filename: "big.mp4", stream: large() })));
+    expect(error).toMatchObject({ class: "disk_low" });
+    // Stopped at the first check after the watermark was crossed, not at the end of the body.
+    expect(sent).toBeLessThanOrEqual(UPLOAD_DISK_CHECK_BYTES + chunk.length);
     await expectNothingLeft(s);
     expect(countRows(s.h.db, "content")).toBe(0);
-
-    // Exactly at the limit fits; the next upload finds the quota used up before reading anything.
-    limitOf(s, data.length);
-    expect((await s.localImport.upload(BOB, partsOf(file("file", data)))).status).toBe(202);
-    let read = false;
-    async function* untouched(): AsyncIterable<Uint8Array> {
-      read = true;
-      yield Buffer.from("x");
-    }
-    limitOf(s, data.length - 1);
-    const refused = await failure(s.localImport.upload(BOB, partsOf({ kind: "file", name: "file", filename: "b.mp4", stream: untouched() })));
-    expect(refused.class).toBe("storage_quota_exceeded");
-    expect(read).toBe(false);
   });
 
-  it("counts bytes of uploads still streaming and leaves users without a limit alone", async () => {
+  it("checks again before the commit: a small upload that crossed nothing on the way still stops", async () => {
     const s = stack();
     const data = fixtureBytes("withAudio");
-    limitOf(s, data.length + 10);
-    let release = (): void => undefined;
-    const held = new Promise<void>((resolve) => (release = resolve));
-    async function* slow(): AsyncIterable<Uint8Array> {
-      yield data.subarray(0, 20);
-      await held;
-      yield data.subarray(20);
+    async function* lowAtTheEnd(): AsyncIterable<Uint8Array> {
+      yield* bytes(data);
+      s.h.disk.low();
     }
-    const first = s.localImport.upload(BOB, partsOf({ kind: "file", name: "file", filename: "a.mp4", stream: slow() }));
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    // 20 bytes in flight + the whole second file cross the limit.
-    expect((await failure(s.localImport.upload(BOB, partsOf(file("file", data))))).class).toBe("storage_quota_exceeded");
-    release();
-    expect((await first).status).toBe(202);
-    expect((await s.localImport.upload(LOCAL, partsOf(file("file", data)))).status).toBe(202);
+    const error = await failure(s.localImport.upload(BOB, partsOf({ kind: "file", name: "file", filename: "a.mp4", stream: lowAtTheEnd() })));
+    expect(error).toMatchObject({ class: "disk_low" });
+    await expectNothingLeft(s);
+    expect(countRows(s.h.db, "content")).toBe(0);
+    s.h.disk.plenty();
+    expect((await s.localImport.upload(BOB, partsOf(file("file", data)))).status).toBe(202);
   });
 });
 

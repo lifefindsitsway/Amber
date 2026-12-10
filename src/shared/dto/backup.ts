@@ -3,12 +3,12 @@ import { backupHeaderSchema, droppedPreferenceSchema, LIBRARY_CATEGORIES, REPLAC
 import { appErrorSchema } from "../errors.ts";
 import { fileGrantSchema } from "./local-media.ts";
 
-/** Client backup export, restore readiness and the update-install maintenance state. */
+/** Backup export (both run modes), restore readiness and the update-install maintenance state. */
 
 const countSchema = z.number().int().nonnegative();
 const idSchema = z.string().min(1).max(64);
 
-/** `POST /api/backup/estimate` [client]. */
+/** `POST /api/backup/estimate` (both modes). */
 export const backupEstimateRequestSchema = z.object({ includeOriginals: z.boolean(), includeCache: z.boolean() }).strict();
 export type BackupEstimateRequest = z.infer<typeof backupEstimateRequestSchema>;
 
@@ -33,9 +33,10 @@ export const backupEstimateDtoSchema = z
 export type BackupEstimateDto = z.infer<typeof backupEstimateDtoSchema>;
 
 /**
- * `POST /api/backup/exports` [client]: `grant` is the shell's `backup_output` grant for the file
- * the user chose. It is optional in the schema only so that a missing grant answers
- * `unauthenticated.file_grant` like a forged or expired one, not a schema error.
+ * `POST /api/backup/exports` (both modes). In the desktop client `grant` is the shell's
+ * `backup_output` grant for the file the user chose; it is optional in the schema only so that
+ * a missing grant answers `unauthenticated.file_grant` like a forged or expired one, not a
+ * schema error. A server writes the archive into its own data directory and takes no grant.
  */
 export const backupExportRequestSchema = z
   .object({
@@ -60,8 +61,11 @@ export const BACKUP_EXPORT_PHASES = ["snapshot", "originals", "cache", "finalize
 export type BackupExportPhase = (typeof BACKUP_EXPORT_PHASES)[number];
 
 /**
- * `GET /api/backup/exports/:id` [client]. Jobs live in the sidecar's memory only. `failedAsset`
- * names the original or cache file whose content no longer matched (`media_changed`).
+ * `GET /api/backup/exports/:id` (both modes). Jobs live in the backend's memory only.
+ * `failedAsset` names the original or cache file whose content no longer matched
+ * (`media_changed`). On a server, `result.downloadPath` is the `/api` path the browser
+ * downloads the finished archive from, under `result.fileName`, until `result.expiresAt` or
+ * until one download delivered it whole.
  */
 export const backupExportJobDtoSchema = z
   .object({
@@ -80,6 +84,9 @@ export const backupExportJobDtoSchema = z
         originals: countSchema,
         cache: countSchema,
         preferencesDropped: z.array(droppedPreferenceSchema),
+        fileName: z.string().exactOptional(),
+        downloadPath: z.string().exactOptional(),
+        expiresAt: z.number().int().positive().exactOptional(),
       })
       .strict()
       .exactOptional(),

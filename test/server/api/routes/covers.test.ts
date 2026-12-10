@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { coverBackfillStatusDtoSchema } from "../../../../src/shared/dto/cover-backfill.ts";
 import { registerCoverBackfillRoutes } from "../../../../src/server/api/routes/covers.ts";
 import { CoverBackfillService } from "../../../../src/server/application/cover-backfill.ts";
-import { createAdmin } from "../../../fixtures/pipeline/admin.ts";
 import { BOB, BOB_TOKEN, createHarness, LOCAL, LOCAL_TOKEN, waitFor, type Harness } from "../../../fixtures/pipeline/harness.ts";
 import { coverRig, rigContent } from "../../../fixtures/platform/covers.ts";
 
@@ -79,15 +78,4 @@ describe("/api/covers/backfill", () => {
     }
   });
 
-  it("drops a user's job when the user is deleted", async () => {
-    const { h, app, rig, backfill } = await setup();
-    rigContent(h, { owner: BOB.userId });
-    const started = await app.inject({ method: "POST", url: "/api/covers/backfill", headers: bob, payload: { mode: "stored" } });
-    expect(started.statusCode).toBe(200);
-    await waitFor(() => rig.calls.length === 1);
-    const { admin } = createAdmin(h, { coverBackfill: backfill });
-    await admin.deleteUser(LOCAL, BOB.userId);
-    expect(backfill.status(BOB)).toEqual({ candidates: 0 });
-    expect(rig.calls[0]?.signal.aborted).toBe(true);
-  });
 });

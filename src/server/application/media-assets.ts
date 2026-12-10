@@ -1,10 +1,11 @@
-import { isCacheRef } from "../../shared/cache-file-name.ts";
+import { cacheFileNameOf, isCacheRef } from "../../shared/cache-file-name.ts";
 import type { BurnOutputDto } from "../../shared/dto/media.ts";
 import type { SaveGrantDto } from "../../shared/dto/local-media.ts";
 import { amberError } from "../domain/errors.ts";
 import type { MediaAsset } from "../domain/media-asset.ts";
 import type { RequestPrincipal } from "../domain/user.ts";
 import type { FileGrantIssuer } from "../ports/file-grant.ts";
+import type { OpenedFile } from "../ports/file-store.ts";
 import type { Repository, RepositoryScope } from "../ports/repository.ts";
 import type { CacheGate } from "../pipeline/cache-gate.ts";
 import { CachePathLocks } from "../pipeline/cache-path-locks.ts";
@@ -13,6 +14,7 @@ import { gateConflict } from "../pipeline/gate-conflict.ts";
 import type { MediaFiles } from "../pipeline/media-files.ts";
 import { isTerminalProjection } from "../pipeline/projection.ts";
 import { displayTitleOf } from "../domain/content.ts";
+import { exportFilename } from "../domain/export/filename.ts";
 
 export interface MediaAssetServiceOptions {
   repository: Repository;
@@ -29,6 +31,9 @@ export interface MediaAssetServiceOptions {
   locks?: Pick<CachePathLocks, "withLock">;
 }
 
+/** Containers a burn product is written in, by the MIME type recorded for it. */
+const BURN_OUTPUT_EXTENSIONS: Readonly<Record<string, string>> = { "video/mp4": "mp4", "video/x-matroska": "mkv" };
+
 /** Kinds a browser may stream in server mode. */
 const PLAYABLE: ReadonlySet<MediaAsset["kind"]> = new Set(["managed_upload", "platform_cache"]);
 
@@ -41,10 +46,21 @@ export function visibleAsset(scope: RepositoryScope, owner: string, assetId: str
   return asset === undefined || scope.contents.get(owner, asset.contentId) === undefined ? undefined : asset;
 }
 
-export interface PlayableMedia {
+/**
+ * An asset's file, already open: size and bytes come from the handle, so a replacement or
+ * removal at its path after opening never mixes two versions into one response. The caller
+ * closes it once the response is done (a started `read` stream closes it on its own end).
+ */
+export interface OpenedMedia {
   mimeType: string;
   sizeBytes: number;
   read(range?: { start: number; end: number }): AsyncIterable<Uint8Array>;
+  close(): Promise<void>;
+}
+
+/** An opened asset offered as a download, with the name the browser saves it under. */
+export interface DownloadableMedia extends OpenedMedia {
+  fileName: string;
 }
 
 /** Media playback, manual removal and the burn products waiting to be saved. */
@@ -58,22 +74,76 @@ export class MediaAssetService {
     this.locks = options.locks ?? new CachePathLocks();
   }
 
-  /** Only available uploads and caches are served; anything else, or a file gone from disk, is `not_found`. */
-  async playable(principal: RequestPrincipal, assetId: string): Promise<PlayableMedia> {
-    const asset = this.options.repository.withTransaction((scope) => visibleAsset(scope, principal.userId, assetId));
-    if (asset === undefined || !PLAYABLE.has(asset.kind) || asset.availability !== "available") {
-      throw amberError("not_found", "media asset is not playable");
-    }
-    const files = this.options.media.storeFor(asset.kind);
-    const stored = await files.stat(asset.storageRef);
-    if (stored === null) {
-      throw amberError("not_found", "media file is gone");
-    }
+  /**
+   * `GET /api/media/:assetId` [server]: only available uploads and caches are served; anything
+   * else, or a file gone from disk, is `not_found`.
+   */
+  async playable(principal: RequestPrincipal, assetId: string): Promise<OpenedMedia> {
+    const { file, asset } = await this.openAsset(principal.userId, assetId, (asset) => PLAYABLE.has(asset.kind));
+    return { mimeType: asset.mimeType, sizeBytes: file.sizeBytes, read: (range) => file.read(range), close: () => file.close() };
+  }
+
+  /**
+   * `GET /api/media/:assetId/download` [server]: one of the owner's available platform caches,
+   * under its cache file name, or a burn product, under the Content's title. Downloading
+   * removes nothing: the browser cannot tell whether the file was saved. Anything else —
+   * another user's, a trashed Content's, a missing or evicted one, any other kind, or a file
+   * gone from disk — is `not_found`.
+   */
+  async downloadable(principal: RequestPrincipal, assetId: string): Promise<DownloadableMedia> {
+    const owner = principal.userId;
+    const { file, asset } = await this.openAsset(owner, assetId, (asset) => (asset.kind === "platform_cache" && isCacheRef(asset.storageRef)) || this.isBurnProduct(owner, asset));
+    const fileName =
+      asset.kind === "platform_cache"
+        ? cacheFileNameOf(asset.storageRef)
+        : this.options.repository.withTransaction((scope) => {
+            const content = scope.contents.get(owner, asset.contentId);
+            return exportFilename(content === undefined ? undefined : displayTitleOf(content), asset.id, BURN_OUTPUT_EXTENSIONS[asset.mimeType.toLowerCase()] ?? "mp4");
+          });
     return {
       mimeType: asset.mimeType,
-      sizeBytes: stored.sizeBytes,
-      read: (range) => files.read(asset.storageRef, range),
+      sizeBytes: file.sizeBytes,
+      fileName,
+      read: (range) => file.read(range),
+      close: () => file.close(),
     };
+  }
+
+  /** A `temporary` asset produced by one of the owner's `burn` Tasks. */
+  private isBurnProduct(owner: string, asset: MediaAsset): boolean {
+    if (asset.kind !== "temporary" || asset.taskId === undefined) {
+      return false;
+    }
+    const taskId = asset.taskId;
+    return this.options.repository.withTransaction((scope) => scope.tasks.get(owner, taskId)?.kind === "burn");
+  }
+
+  /**
+   * Opens the file of one of the owner's visible, available assets that `eligible` accepts.
+   * A cache file is opened under its path's lock, after re-reading the row: whatever replaced
+   * or removed the file since the first read (a same-quality replacement, an eviction) has
+   * finished by then and shows in the row, and nothing can move the file until the handle is
+   * open. The lock is released as soon as it is; the bytes are read from the handle only.
+   */
+  private async openAsset(owner: string, assetId: string, eligible: (asset: MediaAsset) => boolean): Promise<{ asset: MediaAsset; file: OpenedFile }> {
+    const notFound = (): never => {
+      throw amberError("not_found", "media asset is not available");
+    };
+    const usable = (asset: MediaAsset | undefined): asset is MediaAsset => asset !== undefined && asset.availability === "available" && eligible(asset);
+    const first = this.options.repository.withTransaction((scope) => visibleAsset(scope, owner, assetId));
+    if (!usable(first)) {
+      return notFound();
+    }
+    const files = this.options.media.storeFor(first.kind);
+    const open = async (): Promise<{ asset: MediaAsset; file: OpenedFile }> => {
+      const current = this.options.repository.withTransaction((scope) => visibleAsset(scope, owner, assetId));
+      if (!usable(current) || current.kind !== first.kind || current.storageRef !== first.storageRef) {
+        return notFound();
+      }
+      const file = await files.open(current.storageRef);
+      return file === null ? notFound() : { asset: current, file };
+    };
+    return first.kind === "platform_cache" ? this.locks.withLock(first.storageRef, open) : open();
   }
 
   /**
@@ -196,7 +266,11 @@ export class MediaAssetService {
     }
   }
 
-  /** `GET /api/media/burn-outputs` [client]: burn products not yet saved out, oldest first, none of a trashed Content. */
+  /**
+   * `GET /api/media/burn-outputs`: burn products still in the data directory, oldest first,
+   * none of a trashed Content. The client removes one once saved out; in server mode one
+   * stays until the user removes it.
+   */
   listBurnOutputs(principal: RequestPrincipal): BurnOutputDto[] {
     const owner = principal.userId;
     return this.options.repository.withTransaction((scope) =>

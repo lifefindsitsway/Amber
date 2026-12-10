@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { COLLECTION_PREVIEW_ITEMS_MAX, SHORTLINK_MAX_HOPS } from "../../../../shared/defaults.ts";
 import { classifyPlatformDescription } from "../../../domain/content-description.ts";
 import { amberError, isAmberError } from "../../../domain/errors.ts";
+import type { MediaRelay, RelayedBody, RelayedMedia, RelayedMediaHandle, RelayedRange } from "../../../ports/media-relay.ts";
 import type { OutboundHttpClient } from "../../../ports/outbound-http.ts";
 import type {
   CanonicalSubtitle,
@@ -22,6 +23,7 @@ import type {
   VideoTarget,
 } from "../../../ports/platform-source.ts";
 import { downloadPlatformMedia, PLATFORM_MEDIA_MAX_BYTES, type PlatformMediaDownload, type PlatformMediaKind } from "../download.ts";
+import { onlineStreamUnavailable, PlatformMediaRelay } from "../relayed-stream.ts";
 import {
   DOUYIN_IMAGE_HOSTS,
   DOUYIN_MEDIA_HOSTS,
@@ -42,6 +44,7 @@ import {
   metadataOf,
   mixCountOf,
   mixTitleOf,
+  onlineStreamOf,
   parseJsonBody,
   qualitiesOf,
   readDetailResponse,
@@ -109,19 +112,21 @@ async function withScratch<T>(target: string, work: (scratchDir: string) => Prom
  * process-wide visitor session, rebuilt once when the platform refuses a request signature and
  * then cooled down. There is no login. Media and covers come from the platform CDN directly.
  */
-export class DouyinAdapter implements PlatformSourceAdapter {
+export class DouyinAdapter implements PlatformSourceAdapter, MediaRelay {
   readonly kind = "douyin" as const;
   readonly trustedHosts: readonly string[] = DOUYIN_TRUSTED_HOSTS;
   protected readonly http: OutboundHttpClient;
   protected readonly download: PlatformMediaDownload;
   protected readonly now: () => number;
   private readonly client: DouyinClient;
+  private readonly relay: PlatformMediaRelay;
 
   constructor(options: DouyinAdapterOptions) {
     this.http = options.http;
     this.download = options.download ?? downloadPlatformMedia;
     this.now = options.now ?? Date.now;
     this.client = new DouyinClient(this.http, this.now, this.trustedHosts);
+    this.relay = new PlatformMediaRelay(this.http);
   }
 
   parse(url: string): ParsedPlatformUrl | null {
@@ -347,6 +352,27 @@ export class DouyinAdapter implements PlatformSourceAdapter {
       ...(stream.height === undefined ? {} : { height: stream.height }),
       acquisition: "guest",
     };
+  }
+
+  /**
+   * One fresh detail read, then the stream `onlineStreamOf` picks, pinned by probing its
+   * addresses on the media hosts in order (a play redirect is followed to the CDN file it
+   * names), without cookies.
+   */
+  async resolveRelayedStream(ref: PlatformContentRef, _auth: PlatformCredential | undefined, signal: AbortSignal): Promise<RelayedMedia> {
+    const stream = onlineStreamOf(await this.videoDetail(ref, signal));
+    if (stream === undefined) {
+      throw onlineStreamUnavailable();
+    }
+    return this.relay.pin(
+      { urls: stream.urls, height: stream.height, ...(stream.sizeBytes === undefined ? {} : { declaredBytes: stream.sizeBytes }) },
+      { allowedHosts: DOUYIN_MEDIA_HOSTS, trustedHosts: this.trustedHosts, headers: { Referer: DOUYIN_REFERER } },
+      signal,
+    );
+  }
+
+  openRelayedStream(handle: RelayedMediaHandle, range: RelayedRange | undefined, signal: AbortSignal): Promise<RelayedBody> {
+    return this.relay.open(handle, range, signal);
   }
 
   /** Only an https cover on the platform's image hosts is fetched, without any cookie. */

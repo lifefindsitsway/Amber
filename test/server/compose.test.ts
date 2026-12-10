@@ -1,14 +1,28 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { TRASH_RETENTION_MS } from "../../src/server/domain/content.ts";
+import { DataDirBusyError, DataDirLock, isDataDirLocked } from "../../src/server/adapters/sqlite/data-dir-lock.ts";
+import { MASTER_KEY_FILE } from "../../src/server/adapters/secret-store/master-key.ts";
+import { openDatabase } from "../../src/server/adapters/sqlite/database.ts";
+import { ServerAccountRefused } from "../../src/server/application/auth.ts";
 import { compose, hostBrowserSwitch, listenAddress, parseHostBrowser, parsePublicOrigin, readConfig, type Composition } from "../../src/server/compose.ts";
 import type { HostBrowser, HostBrowserSession } from "../../src/server/ports/host-browser.ts";
 import { tempDataDir } from "../tools/sqlite.ts";
 import { SERVER_PORT_DEFAULT } from "../../src/shared/defaults.ts";
 import { composeServerStack } from "../fixtures/server/composed-stack.ts";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { DISPLACED_FILE, writeSwapRecord } from "../../src/server/pipeline/cache-swap.ts";
+import { CACHE_SCRATCH_DIR } from "../../src/shared/app-identity.ts";
 
-const SERVER_ENV = { AMBER_MODE: "server", AMBER_DATA_DIR: "/data", AMBER_BIN_DIR: "/opt/amber/bin", AMBER_PUBLIC_ORIGIN: "https://amber.example.com" };
+const SERVER_ENV = {
+  AMBER_MODE: "server",
+  AMBER_DATA_DIR: "/data",
+  AMBER_BIN_DIR: "/opt/amber/bin",
+  AMBER_PUBLIC_ORIGIN: "https://amber.example.com",
+  AMBER_TRUSTED_PROXY_CIDRS: "127.0.0.1/32",
+};
 
 describe("readConfig", () => {
   it("reads the server-mode environment: mode, directories, log level, public origin and trusted proxies", () => {
@@ -21,7 +35,20 @@ describe("readConfig", () => {
       publicOrigin: "https://amber.example.com",
       trustedProxyCidrs: ["172.18.0.0/16", "10.0.0.0/8"],
     });
-    expect(readConfig(SERVER_ENV)).toMatchObject({ trustedProxyCidrs: [] });
+    const { AMBER_TRUSTED_PROXY_CIDRS: _none, ...withoutProxies } = SERVER_ENV;
+    expect(readConfig({ ...withoutProxies, AMBER_PUBLIC_ORIGIN: "http://localhost:4191" })).toMatchObject({ trustedProxyCidrs: [] });
+  });
+
+  it("runs the deployment check: the local instance starts, unsafe combinations stop start-up", () => {
+    const { AMBER_TRUSTED_PROXY_CIDRS: _none, ...withoutProxies } = SERVER_ENV;
+    expect(readConfig({ ...withoutProxies, AMBER_HOST: "127.0.0.1", AMBER_PUBLIC_ORIGIN: "http://localhost:4191" })).toMatchObject({ publicOrigin: "http://localhost:4191" });
+    expect(() => readConfig(withoutProxies)).toThrow(/AMBER_TRUSTED_PROXY_CIDRS/u);
+    expect(() => readConfig({ ...SERVER_ENV, AMBER_TRUSTED_PROXY_CIDRS: "0.0.0.0/0" })).toThrow(/AMBER_TRUSTED_PROXY_CIDRS/u);
+    expect(() => readConfig({ ...SERVER_ENV, AMBER_HOST: "0.0.0.0" })).toThrow(/AMBER_LISTEN_PUBLIC=1/u);
+    expect(readConfig({ ...SERVER_ENV, AMBER_HOST: "0.0.0.0", AMBER_LISTEN_PUBLIC: "1" })).toMatchObject({ mode: "server" });
+    expect(() => readConfig({ ...SERVER_ENV, AMBER_HOST: "0.0.0.0", AMBER_LISTEN_PUBLIC: "yes" })).toThrow(/AMBER_LISTEN_PUBLIC/u);
+    expect(() => readConfig({ ...SERVER_ENV, AMBER_HOST: "0.0.0.0", AMBER_LISTEN_PUBLIC: "1", AMBER_PUBLIC_ORIGIN: "http://127.0.0.1:4191" })).toThrow(/loopback host/u);
+    expect(() => readConfig({ ...SERVER_ENV, AMBER_PUBLIC_ORIGIN: "http://amber.example.com" })).toThrow(/AMBER_PUBLIC_ORIGIN/u);
   });
 
   it("reads AMBER_HOST_BROWSER strictly: unset, empty or 0 is off, 1 is on, anything else stops start-up", () => {
@@ -103,6 +130,120 @@ describe("compose lifecycle", () => {
       // Waits for the trash timer and the file worker before the database closes.
       await stack.close();
     }
+  });
+});
+
+describe("the video cache in server mode", () => {
+  it("serves the cache and burn routes, playback and download, keeps the cache in <data dir>/media, and leaves out the shell-only routes", async () => {
+    const stack = await composeServerStack();
+    try {
+      const routes = stack.composition.routes.map((route) => `${route.method} ${route.url}`);
+      expect(routes).toEqual(
+        expect.arrayContaining([
+          "GET /api/contents/:id/cache-media/qualities",
+          "POST /api/contents/:id/cache-media/inspect",
+          "POST /api/contents/:id/cache-media",
+          "GET /api/media/cache-location",
+          "PUT /api/media/cache-location",
+          "POST /api/media/cache-location/holds/:assetId/keep",
+          "POST /api/media/cache-location/holds/:assetId/restore",
+          "GET /api/media/:assetId/download",
+          "POST /api/contents/:id/burn",
+          "GET /api/media/burn-outputs",
+        ]),
+      );
+      for (const absent of ["PUT /api/media/:assetId/relink", "POST /api/media/:assetId/save-grant"]) {
+        expect(routes).not.toContain(absent);
+      }
+      const location = await stack.send({ method: "GET", url: "/api/media/cache-location" }, stack.adminCookie);
+      expect(location.statusCode).toBe(200);
+      expect(location.json()).toMatchObject({ path: join(stack.dataDir, "media"), isDefault: true, available: true, fileCount: 0, holds: [] });
+    } finally {
+      await stack.close();
+    }
+  });
+
+  it("finishes a replacement a crash interrupted after its commit, then offers the new cache as a download", async () => {
+    const stack = await composeServerStack();
+    try {
+      const OLD = Buffer.from("old cache bytes");
+      const NEW = Buffer.from("new cache bytes, replaced");
+      const sha = (bytes: Buffer) => `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+      const userId = stack.composition.repository.withTransaction((scope) => scope.users.list()[0]?.id) as string;
+      const contentId = "01CACHECONTENT000000000000";
+      const oldId = "01OLDCACHE0000000000000000";
+      const newId = "01NEWCACHE0000000000000000";
+      const target = "media/课 [720P].mp4";
+      const cacheRow = (id: string, bytes: Buffer, availability: "available" | "evicted") => ({
+        id, userId, contentId, kind: "platform_cache" as const, storageRef: target, mimeType: "video/mp4", sizeBytes: bytes.length, quality: "720", qualityVerified: true,
+        fingerprint: sha(bytes), availability, retentionPolicy: "evictable" as const, createdAt: 1,
+      });
+      stack.composition.repository.withTransaction((scope) => {
+        scope.contents.insert({
+          id: contentId, userId, title: "课", processingStatus: "succeeded", createdAt: 1, updatedAt: 1,
+          source: { kind: "youtube", sourceUrl: "https://www.youtube.com/watch?v=abcdefghijk", platformContentId: "abcdefghijk" },
+        });
+        scope.mediaAssets.insert(cacheRow(oldId, OLD, "evicted"));
+        scope.mediaAssets.insert(cacheRow(newId, NEW, "available"));
+      });
+      const cacheDir = join(stack.dataDir, "media");
+      const scratch = join(cacheDir, CACHE_SCRATCH_DIR, newId);
+      mkdirSync(scratch, { recursive: true });
+      writeFileSync(join(cacheDir, "课 [720P].mp4"), NEW);
+      writeFileSync(join(scratch, DISPLACED_FILE), OLD);
+      await writeSwapRecord(scratch, {
+        v: 1, targetRef: target, newAssetId: newId, newSizeBytes: NEW.length, newDigest: sha(NEW),
+        displaced: { assetId: oldId, sizeBytes: OLD.length, digest: sha(OLD) },
+      });
+      await stack.composition.startBackground();
+      expect(existsSync(scratch)).toBe(false);
+      expect(readFileSync(join(cacheDir, "课 [720P].mp4"))).toEqual(NEW);
+      const download = await stack.send({ method: "GET", url: `/api/media/${newId}/download` }, stack.adminCookie);
+      expect(download.statusCode).toBe(200);
+      expect(download.rawPayload).toEqual(NEW);
+      expect((await stack.send({ method: "GET", url: `/api/media/${oldId}/download` }, stack.adminCookie)).statusCode).toBe(404);
+    } finally {
+      await stack.close();
+    }
+  });
+
+  it("moves the cache to a server folder the admin names, and starts again on it", async () => {
+    const stack = await composeServerStack();
+    const folder = tempDataDir("amber-stack-cache-");
+    try {
+      const moved = await stack.send({ method: "PUT", url: "/api/media/cache-location", payload: { folder } }, stack.adminCookie);
+      expect(moved.statusCode).toBe(202);
+      let location = moved.json() as { path: string; isDefault: boolean; migration?: unknown };
+      for (let tries = 0; location.migration !== undefined && tries < 50; tries++) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        location = (await stack.send({ method: "GET", url: "/api/media/cache-location" }, stack.adminCookie)).json();
+      }
+      expect(location).toMatchObject({ path: join(realpathSync(folder), "media"), isDefault: false });
+      expect(location.migration).toBeUndefined();
+      // A folder inside the data directory is refused before anything is created there.
+      const inside = await stack.send({ method: "PUT", url: "/api/media/cache-location", payload: { folder: join(stack.dataDir, "backups") } }, stack.adminCookie);
+      expect(inside.statusCode).toBe(400);
+      expect(inside.json().error.details).toEqual({ reason: "overlaps_data_dir" });
+      expect(existsSync(join(stack.dataDir, "backups", "media"))).toBe(false);
+      // The desktop client's shell-signed form means nothing here.
+      const signed = await stack.send({ method: "PUT", url: "/api/media/cache-location", payload: { path: "/x/media", grant: "g" } }, stack.adminCookie);
+      expect(signed.statusCode).toBe(400);
+    } finally {
+      await stack.close();
+    }
+    // A database naming a custom cache directory starts like any other.
+    const again = await compose({
+      mode: "server",
+      dataDir: stack.dataDir,
+      binDir: stack.dataDir,
+      logLevel: "error",
+      logDestination: { write: () => undefined },
+      env: {},
+      publicOrigin: "https://amber.example",
+      trustedProxyCidrs: [],
+      hostBrowser: false,
+    });
+    await again.shutdown();
   });
 });
 
@@ -244,5 +385,155 @@ describe("compose with the host-browser switch", () => {
     } finally {
       stderr.mockRestore();
     }
+  });
+});
+
+describe("compose security headers by deployment", () => {
+  it("sends HSTS for a public origin and not for a loopback one", async () => {
+    const stack = await composeServerStack();
+    try {
+      const response = await stack.composition.app.inject({ method: "GET", url: "/api/version" });
+      expect(response.headers["strict-transport-security"]).toBe("max-age=31536000");
+      expect(response.headers["x-frame-options"]).toBe("DENY");
+    } finally {
+      await stack.close();
+    }
+    const loopback = await compose({
+      mode: "server",
+      dataDir: tempDataDir("amber-loopback-"),
+      binDir: "/opt/amber/bin",
+      logLevel: "error",
+      logDestination: { write: () => undefined },
+      env: {},
+      publicOrigin: "http://127.0.0.1:4191",
+      trustedProxyCidrs: [],
+      webRoot: tempDataDir("amber-loopback-web-"),
+    });
+    try {
+      const response = await loopback.app.inject({ method: "GET", url: "/api/version" });
+      expect(response.statusCode).toBe(200);
+      expect(response.headers["strict-transport-security"]).toBeUndefined();
+      expect(response.headers["x-frame-options"]).toBe("DENY");
+    } finally {
+      await loopback.shutdown();
+    }
+  });
+});
+
+describe("server-mode start-up: the single account and the data directory lock", () => {
+  const ORIGIN = "https://amber.example";
+
+  function serverConfig(dataDir: string, env: Record<string, string> = {}): Parameters<typeof compose>[0] {
+    return {
+      mode: "server",
+      dataDir,
+      binDir: dataDir,
+      logLevel: "error",
+      logDestination: { write: () => undefined },
+      env: { ...env },
+      publicOrigin: ORIGIN,
+      trustedProxyCidrs: [],
+      webRoot: tempDataDir("amber-account-web-"),
+    };
+  }
+
+  /** A data directory whose migrated database holds exactly the given accounts. */
+  function withAccounts(accounts: Array<{ id: string; role?: string; status?: string; login?: boolean }>): string {
+    const dir = tempDataDir("amber-account-");
+    const { db } = openDatabase(join(dir, "amber.db"), { backupDir: join(dir, "backups") });
+    for (const account of accounts) {
+      db.prepare("INSERT INTO user (id, role, status, created_at) VALUES (?, ?, ?, 1)").run(account.id, account.role ?? "admin", account.status ?? "active");
+      if (account.login !== false) {
+        db.prepare("INSERT INTO user_credential (user_id, username, password_hash, must_change_password) VALUES (?, ?, '<placeholder-hash>', 0)").run(account.id, `name-${account.id}`);
+      }
+    }
+    db.close();
+    return dir;
+  }
+
+  /** What a start-up would write first: built-in templates, instance settings, the master key file. */
+  function written(dir: string) {
+    const { db } = openDatabase(join(dir, "amber.db"), { backupDir: join(dir, "backups") });
+    try {
+      const count = (table: string) => (db.prepare(`SELECT count(*) AS n FROM ${table}`).get() as { n: number }).n;
+      return { templates: count("summary_template"), settings: count("instance_settings"), sessions: count("session"), masterKey: existsSync(join(dir, "secrets", MASTER_KEY_FILE)) };
+    } finally {
+      db.close();
+    }
+  }
+
+  async function refusal(dir: string): Promise<string> {
+    const error = await compose(serverConfig(dir)).then(
+      async (composition) => {
+        await composition.shutdown();
+        throw new Error("expected start-up to be refused");
+      },
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(ServerAccountRefused);
+    return String((error as Error).message);
+  }
+
+  it("without an account, opens the first-run setup", async () => {
+    const composition = await compose(serverConfig(tempDataDir("amber-account-")));
+    try {
+      expect(composition.setupToken?.value).toEqual(expect.any(String));
+    } finally {
+      await composition.shutdown();
+    }
+  });
+
+  it("starts with one active administrator that can log in, and ignores a preset then", async () => {
+    const dir = withAccounts([{ id: "acct-1" }]);
+    const composition = await compose(serverConfig(dir, { AMBER_ADMIN_USERNAME: "other-admin", AMBER_ADMIN_PASSWORD: "initial-placeholder-pw" }));
+    try {
+      expect(composition.setupToken).toBeUndefined();
+      expect(composition.repository.withTransaction((scope) => scope.users.list()).map((user) => user.id)).toEqual(["acct-1"]);
+    } finally {
+      await composition.shutdown();
+    }
+  });
+
+  it.each([
+    ["has no login credential", { id: "acct-1", login: false }],
+    ["is suspended", { id: "acct-1", status: "suspended" }],
+    ["is not an administrator", { id: "acct-1", role: "user" }],
+  ] as const)("refuses one account that %s, points to reset-password and writes nothing", async (problem, account) => {
+    const dir = withAccounts([account]);
+    const message = await refusal(dir);
+    expect(message).toContain(problem);
+    expect(message).toContain("reset-password");
+    expect(written(dir)).toEqual({ templates: 0, settings: 0, sessions: 0, masterKey: false });
+    // The refusal released the data directory.
+    DataDirLock.acquire(dir).release();
+  });
+
+  it("refuses more than one account, naming each by id only, and changes nothing", async () => {
+    const dir = withAccounts([{ id: "acct-1" }, { id: "acct-2", role: "user" }]);
+    const message = await refusal(dir);
+    expect(message).toContain("acct-1");
+    expect(message).toContain("acct-2");
+    expect(message).not.toContain("name-acct");
+    expect(written(dir)).toEqual({ templates: 0, settings: 0, sessions: 0, masterKey: false });
+    const { db } = openDatabase(join(dir, "amber.db"), { backupDir: join(dir, "backups") });
+    try {
+      expect(db.prepare("SELECT id, role, status FROM user ORDER BY id").all()).toEqual([
+        { id: "acct-1", role: "admin", status: "active" },
+        { id: "acct-2", role: "user", status: "active" },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("holds the data directory while it runs: a second server on it is refused until the first shuts down", async () => {
+    const dir = withAccounts([{ id: "acct-1" }]);
+    const first = await compose(serverConfig(dir));
+    await expect(compose(serverConfig(dir))).rejects.toBeInstanceOf(DataDirBusyError);
+    expect(isDataDirLocked(dir)).toBe(true);
+    await first.shutdown();
+    expect(isDataDirLocked(dir)).toBe(false);
+    const second = await compose(serverConfig(dir));
+    await second.shutdown();
   });
 });

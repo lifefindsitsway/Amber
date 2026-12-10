@@ -36,6 +36,9 @@ const MUST_BE_EMPTY = [
   "network_allowlist",
 ] as const;
 
+/** The kind of media asset a backup's originals are: the desktop client's own files, or a server's uploads. */
+export type OriginalKind = "external_local" | "managed_upload";
+
 function invalid(reason: string): Error {
   return amberError("backup_invalid", reason);
 }
@@ -171,15 +174,15 @@ export class StagedDatabase {
   }
 
   /**
-   * Every file the header lists must belong to a row of the right kind: originals to
-   * `external_local` rows, caches to `available` `platform_cache` rows stored under the
-   * archive path's name.
+   * Every file the header lists must belong to a row of the right kind: originals to rows of
+   * `originalKind` (`external_local` from the desktop client, `managed_upload` from a server),
+   * caches to `available` `platform_cache` rows stored under the archive path's name.
    */
-  checkMedia(header: BackupHeader): void {
+  checkMedia(header: BackupHeader, originalKind: OriginalKind): void {
     const row = this.db.prepare("SELECT kind, storage_ref, availability FROM media_asset WHERE id = ?");
     for (const original of header.originals) {
       const found = row.get(original.assetId) as { kind: string } | undefined;
-      if (found?.kind !== "external_local") {
+      if (found?.kind !== originalKind) {
         throw invalid("an archived original has no matching media asset");
       }
     }
@@ -191,25 +194,42 @@ export class StagedDatabase {
     }
   }
 
-  /** Points each restored original at its new file and marks it available, in one transaction. */
-  relocateOriginals(paths: ReadonlyMap<string, string>): void {
-    const update = this.db.prepare("UPDATE media_asset SET storage_ref = ?, availability = 'available' WHERE id = ? AND kind = 'external_local'");
+  /** The owner and Content of each original, by asset id: an upload's place in the data directory follows from them. */
+  ownersOf(assetIds: readonly string[]): Map<string, { userId: string; contentId: string }> {
+    const row = this.db.prepare("SELECT user_id AS userId, content_id AS contentId FROM media_asset WHERE id = ?");
+    const owners = new Map<string, { userId: string; contentId: string }>();
+    for (const assetId of assetIds) {
+      const found = row.get(assetId) as { userId: string; contentId: string } | undefined;
+      if (found === undefined) {
+        throw invalid("an archived original has no matching media asset");
+      }
+      owners.set(assetId, found);
+    }
+    return owners;
+  }
+
+  /**
+   * Points each restored original at its new location (an absolute path for `external_local`,
+   * a data directory ref for `managed_upload`) and marks it available, in one transaction.
+   */
+  relocateOriginals(locations: ReadonlyMap<string, string>, originalKind: OriginalKind): void {
+    const update = this.db.prepare("UPDATE media_asset SET storage_ref = ?, availability = 'available' WHERE id = ? AND kind = ?");
     this.db.transaction(() => {
-      for (const [assetId, path] of paths) {
-        if (update.run(path, assetId).changes !== 1) {
+      for (const [assetId, location] of locations) {
+        if (update.run(location, assetId, originalKind).changes !== 1) {
           throw invalid("an archived original has no matching media asset");
         }
       }
     })();
   }
 
-  counts(): RestoredCounts {
-    const count = (sql: string): number => (this.db.prepare(sql).get() as { n: number }).n;
+  counts(originalKind: OriginalKind): RestoredCounts {
+    const count = (sql: string, ...params: unknown[]): number => (this.db.prepare(sql).get(...params) as { n: number }).n;
     return {
       contents: count("SELECT count(*) AS n FROM content"),
       collections: count("SELECT count(*) AS n FROM collection"),
       notes: count("SELECT count(*) AS n FROM note"),
-      missingOriginals: count("SELECT count(*) AS n FROM media_asset WHERE kind = 'external_local' AND availability = 'missing'"),
+      missingOriginals: count("SELECT count(*) AS n FROM media_asset WHERE kind = ? AND availability = 'missing'", originalKind),
       profilesNeedingCredentials: count("SELECT (SELECT count(*) FROM provider_profile) + (SELECT count(*) FROM asr_provider_profile) AS n"),
     };
   }

@@ -32,6 +32,20 @@ export class FileTooLargeError extends Error {
 }
 
 /**
+ * A file opened for reading. Size and bytes come from the open handle, never from the path
+ * again: replacing or removing the file at its path afterwards changes neither, so one
+ * response built on it sends one version of the file whole. Close it once done; a stream
+ * returned by `read` closes the handle itself when it ends or is destroyed.
+ */
+export interface OpenedFile {
+  readonly sizeBytes: number;
+  /** Streams the whole file, or the inclusive byte range `[start, end]` of it; call at most once. */
+  read(range?: { start: number; end?: number }): AsyncIterable<Uint8Array>;
+  /** Releases the handle; harmless when it is already closed. */
+  close(): Promise<void>;
+}
+
+/**
  * Files under the data directory, addressed by refs relative to it: `assets/<userId>/
  * <contentId>/<assetId>` for media of every kind, `tmp/tasks/<taskId>/…` for Task
  * scratch files and checkpoints, `tmp/cookies/`, `tmp/backup/`. Refs never contain the
@@ -50,6 +64,8 @@ export interface FileStore {
   /** Streams a file, or the inclusive byte range `[start, end]` of it. */
   read(ref: string, range?: { start: number; end?: number }): AsyncIterable<Uint8Array>;
   stat(ref: string): Promise<{ sizeBytes: number } | null>;
+  /** Opens a regular file for reading, or `null` when nothing (or no regular file) is at the ref. */
+  open(ref: string): Promise<OpenedFile | null>;
   /** `sha256:<hex>` of the file's content, or `null` when it does not exist. */
   digest(ref: string): Promise<string | null>;
   /** Removes a file, or a directory with everything under it; a missing ref is not an error. */

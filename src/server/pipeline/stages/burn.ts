@@ -12,12 +12,15 @@ import { MULTIPLE_LANGUAGES, trackLanguageCode } from "../../domain/export/langu
 import { amberError, isAmberError } from "../../domain/errors.ts";
 import type { MediaAsset } from "../../domain/media-asset.ts";
 import { burnTaskRequestSchema, type BurnTaskRequest, type BurnTaskRequestV1, type BurnTaskRequestV2 } from "../../domain/task-request.ts";
-import type { FileStore } from "../../ports/file-store.ts";
+import { CACHE_DISK_CHECK_INTERVAL_MS } from "../../../shared/defaults.ts";
+import type { FileStore, StoredFile } from "../../ports/file-store.ts";
 import type { Repository } from "../../ports/repository.ts";
 import type { MediaInspection, SubtitleMuxer, SubtitleTrack } from "../../ports/subtitle-muxer.ts";
 import type { BurnOptions, VideoBurner } from "../../ports/video-burner.ts";
 import type { StageExecutionContext, StageExecutor, StageOutcome } from "../executor.ts";
+import { belowWatermark, type DiskUsageProbe } from "../disk-watermark.ts";
 import type { MediaFiles } from "../media-files.ts";
+import type { InstanceSettingsSource } from "../scheduler.ts";
 import { assetPath, assetRef, availableVideoSource, markMissing, singleStore, taskScratchRef } from "./source-media.ts";
 
 /** The ASS text of a Content's revision(s), rendered the way subtitle export renders it, in the fixed ASS styles. */
@@ -51,6 +54,13 @@ export interface BurnStageDeps {
   styledSubtitles: StyledSubtitleSource;
   /** `sha256:<hex>` of the bundled subtitle font: another font draws another picture. */
   fontDigest: () => Promise<string>;
+  /**
+   * Server mode: the product grows inside the data directory, so while it is written the
+   * directory is measured every `diskCheckIntervalMs` against its low-water mark, cap
+   * included, and once more before the product is committed. Absent, nothing is watched.
+   */
+  dataDir?: { disk: DiskUsageProbe; settings: InstanceSettingsSource };
+  diskCheckIntervalMs?: number;
   now?: () => number;
   newId?: () => string;
 }
@@ -79,10 +89,9 @@ async function* utf8(lines: AsyncIterable<string>): AsyncIterable<Uint8Array> {
 }
 
 /**
- * The `burn` stage (client only): burns the frozen revision(s) into the
- * Content's available original or cached video and registers the product as the Task's
- * `temporary` asset, which the janitor leaves for the client to save. `resultJson` =
- * `{ assetId }`.
+ * The `burn` stage: burns the frozen revision(s) into the Content's available original or
+ * cached video and registers the product as the Task's `temporary` asset, which the janitor
+ * leaves for the user to save or download and remove. `resultJson` = `{ assetId }`.
  *
  * The ASS file goes to the Task's scratch directory; the encode is one file-backed
  * WorkUnit under the heavy semaphore whose input digest covers the source and the exact
@@ -131,9 +140,9 @@ export class BurnStageExecutor implements StageExecutor {
       run: (signal) =>
         context.withHeavySlot(async () => {
           const ref = assetRef({ userId: owner, contentId, id: this.newId() });
-          const stored = await files.writeAtomic(ref, async (partial) => {
-            await this.burnFrom(source, files.pathOf(subtitleRef), partial, (progress) => context.reportProgress(progress), signal);
-          });
+          const stored = await this.writeProduct(ref, signal, (partial, watched) =>
+            this.burnFrom(source, files.pathOf(subtitleRef), partial, (progress) => context.reportProgress(progress), watched),
+          );
           return { outputRef: ref, outputDigest: stored.digest };
         }),
     });
@@ -226,9 +235,9 @@ export class BurnStageExecutor implements StageExecutor {
       run: (unitSignal) =>
         context.withHeavySlot(async () => {
           const ref = assetRef({ userId: owner, contentId, id: this.newId() });
-          const stored = await files.writeAtomic(ref, async (partial) => {
-            await this.markingMissing(source, () => work(partial, (progress) => context.reportProgress(progress), unitSignal));
-          });
+          const stored = await this.writeProduct(ref, unitSignal, (partial, watched) =>
+            this.markingMissing(source, () => work(partial, (progress) => context.reportProgress(progress), watched)),
+          );
           return { outputRef: ref, outputDigest: stored.digest };
         }),
     });
@@ -255,6 +264,94 @@ export class BurnStageExecutor implements StageExecutor {
       case "bilingual":
         return [{ mode: "bilingual", language: MULTIPLE_LANGUAGES, title: exportFile.subtitleTrack.bilingual }, original, translation];
     }
+  }
+
+  /**
+   * Writes the product through its partial file. An empty file is a failed export, never a
+   * product. With the data directory watched, a reading below the low-water mark stops the
+   * tool, and the finished file is measured once more before it is committed; either way the
+   * partial file is removed and the run fails with `disk_low`.
+   */
+  private async writeProduct(ref: string, signal: AbortSignal, produce: (partial: string, signal: AbortSignal) => Promise<unknown>): Promise<StoredFile> {
+    const write = async (partial: string): Promise<void> => {
+      await this.watchingDataDir(signal, (watched) => produce(partial, watched));
+    };
+    return this.deps.files.writeAtomic(ref, write, {
+      beforeCommit: async (_partial, stored) => {
+        if (stored.sizeBytes === 0) {
+          throw amberError("internal", "the export produced an empty file", { code: "internal.tool_failed" });
+        }
+        if ((await this.dataDirLow()) === true) {
+          throw dataDirLowError();
+        }
+      },
+    });
+  }
+
+  /** Whether the data directory is below its low-water mark; `undefined` when unwatched or unreadable right now. */
+  private async dataDirLow(): Promise<boolean | undefined> {
+    const watched = this.deps.dataDir;
+    if (watched === undefined) {
+      return undefined;
+    }
+    try {
+      return belowWatermark(await watched.disk.diskUsage(), watched.settings.effective());
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Runs `work` while the data directory is read every `diskCheckIntervalMs`: a reading below
+   * the low-water mark aborts the work and the run fails with `disk_low`. An unreadable
+   * reading stops nothing; the next one decides. A reading still in flight when the work has
+   * ended no longer changes the outcome.
+   */
+  private async watchingDataDir<T>(signal: AbortSignal, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    if (this.deps.dataDir === undefined) {
+      return work(signal);
+    }
+    const controller = new AbortController();
+    const forward = () => controller.abort(signal.reason);
+    signal.addEventListener("abort", forward, { once: true });
+    if (signal.aborted) {
+      forward();
+    }
+    let low = false;
+    let checking = false;
+    let done = false;
+    const check = async () => {
+      if (checking || low || done) {
+        return;
+      }
+      checking = true;
+      try {
+        if ((await this.dataDirLow()) === true && !done) {
+          low = true;
+          controller.abort();
+        }
+      } finally {
+        checking = false;
+      }
+    };
+    const timer = setInterval(() => void check(), this.deps.diskCheckIntervalMs ?? CACHE_DISK_CHECK_INTERVAL_MS);
+    let result: T;
+    try {
+      result = await work(controller.signal);
+    } catch (error) {
+      if (low && !signal.aborted) {
+        throw dataDirLowError();
+      }
+      throw error;
+    } finally {
+      done = true;
+      clearInterval(timer);
+      signal.removeEventListener("abort", forward);
+    }
+    if (low) {
+      throw dataDirLowError();
+    }
+    return result;
   }
 
   /** The product as the Task's `temporary` asset; a re-run after a crash finds the one already registered. */
@@ -302,6 +399,10 @@ export class BurnStageExecutor implements StageExecutor {
       this.deps.burner.burn({ video: assetPath(source, this.deps.media ?? singleStore(this.deps.files)), subtitle: subtitlePath }, { path: partial }, onProgress, signal),
     );
   }
+}
+
+function dataDirLowError(): Error {
+  return amberError("disk_low", "the data directory ran low while exporting the video");
 }
 
 /** A committed output file, before it is registered as an asset. */

@@ -13,6 +13,7 @@ export const settings = {
     storage: "存储",
     backup: "备份与恢复",
     shortcuts: "快捷键",
+    network: "出网白名单",
   },
   common: {
     saved: "已保存",
@@ -649,13 +650,11 @@ export const settings = {
     lowWaterFreeGB: "最低剩余空间（GB）",
     lowWaterFreeRatio: "最低剩余比例（0–1）",
     diskExplainer: {
-      directoriesLocal:
+      directories:
         "数据目录存放资料库、上传的原始文件、日志和处理中的临时文件等，「数据目录上限」只计算这部分；缓存目录存放从平台缓存的视频、音频及其临时文件，不计入数据目录上限，也不设总量上限。",
-      directoriesServer: "数据目录存放资料库、上传的原始文件、日志和处理中的临时文件等，「数据目录上限」计算的就是它的大小。",
       lowWater:
         "最低剩余空间和最低剩余比例一起决定每块磁盘至少要留出的空闲：必须保留的空闲 = max(最低剩余空间，最低剩余比例 × 磁盘总容量)，即两者取较大值。比例为 0 时只看最低剩余空间，例如 1 TB 的磁盘，最低剩余空间 10 GB、比例 0.2 时需保留 200 GB，比例为 0 时需保留 10 GB。",
-      effectLocal: "空闲低于这个值时不再开始新任务；数据目录和缓存目录在不同磁盘上时各自计算。",
-      effectServer: "空闲低于这个值时不再开始新任务。",
+      effect: "空闲低于这个值时不再开始新任务；数据目录和缓存目录在不同磁盘上时各自计算。",
     },
     uploadRetentionDefault: "上传文件默认保留策略",
     retention: {
@@ -664,21 +663,15 @@ export const settings = {
     },
     fromEnv: "由环境变量设定",
     forbidden: "只有管理员可以修改实例参数",
-    serverHint: "服务器的实例参数在「系统管理 › 实例参数」中设置。",
     lowWaterHint: {
       text: "缓存已不设上限，建议把最低剩余比例改为 0，只保留 {{gb}} GB",
       apply: "改为只保留 {{gb}} GB",
       dismiss: "不再提示",
     },
-    mine: {
-      title: "我的存储空间",
-      limited: "已用 {{used}} / 配额 {{limit}}，剩余 {{remaining}}",
-      unlimited: "已用 {{used}}；未单独设置配额，与服务器上的其他用户共用磁盘空间",
-      hint: "上传的文件计入存储空间；删除不需要的内容即可释放。配额由管理员设置。",
-    },
     cache: {
       title: "本地缓存",
       intro: "从平台缓存的视频和音频以标题命名存放在这个目录，可以直接打开、播放或复制。它由 Amber 管理：不设总量上限，也不会自动清理，所在磁盘剩余空间不足时停止新的缓存；在这里改名的文件 Amber 不再管理，但「卸载并删除全部数据」时仍会一起删除。需要长期保留请在内容页「另存为」到别处。",
+      introServer: "从平台缓存的视频和音频以标题命名存放在服务器的这个目录。它由 Amber 管理：不设总量上限，也不会自动清理，所在磁盘剩余空间不足时停止新的缓存。需要长期保留请在内容页「下载」到本机。",
       location: "缓存目录",
       usage: "Amber 缓存：已用 {{used}}（{{count}} 个文件）",
       usageWithFree: "Amber 缓存：已用 {{used}}（{{count}} 个文件）· 所在磁盘剩余 {{free}}",
@@ -686,8 +679,15 @@ export const settings = {
       openFolder: "打开文件夹",
       change: "更改位置",
       restoreDefault: "恢复默认",
+      changeServer: {
+        title: "更改缓存位置",
+        intro: "填写服务器上一个已存在文件夹的绝对路径。Amber 会在其中新建 media 文件夹存放缓存（填的已经是 Amber 的缓存文件夹时直接使用），并把现有缓存迁移过去。运行 Amber 的系统用户需要对这个文件夹有写权限。",
+        folder: "服务器上的文件夹",
+        placeholder: "例如 /srv/amber-cache",
+      },
       unavailable: "缓存位置不可用",
       unavailableHint: "当前缓存目录无法访问。重新接入该磁盘后会自动恢复；也可以更改位置或恢复默认，此时旧缓存会被放弃，需要时可重新缓存。",
+      unavailableHintServer: "当前缓存目录无法访问。请检查服务器上该目录的挂载与权限，恢复访问后会自动可用；也可以更改位置或恢复默认，此时旧缓存会被放弃，需要时可重新缓存。",
       copying: "正在迁移 {{copied}} / {{total}}（{{count}} 个文件）…",
       cleanupPending: "正在清理原位置的旧文件…",
       failed: "上次更改位置未完成，缓存仍在原位置。",
@@ -707,12 +707,16 @@ export const settings = {
       title: "待保存的导出视频",
       intro: "导出的字幕视频先放在 Amber 的数据目录里，另存到你选的位置后自动删除；不需要的可以直接删除。",
       empty: "没有待保存的导出视频",
+      titleServer: "导出的字幕视频",
+      introServer: "导出的字幕视频保存在服务器的数据目录里，下载后不会自动删除；不再需要时请在这里删除。",
+      emptyServer: "没有导出的字幕视频",
       untitled: "未命名内容",
       format: {
         mp4: "MP4",
         mkv: "MKV",
       },
       saveAs: "另存为",
+      download: "下载",
       saved: "已保存到 {{path}}",
       deleteConfirm: "删除「{{title}}」的导出视频？删除后需要重新导出。",
     },

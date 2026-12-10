@@ -3,7 +3,7 @@ import { join } from "node:path";
 import Fastify from "fastify";
 import { afterEach, describe, expect, it } from "vitest";
 import { installErrorHandling } from "../../../src/server/api/errors.ts";
-import { installSecurityHeaders, registerWebHosting, spaFallback } from "../../../src/server/api/web-hosting.ts";
+import { installSecurityHeaders, PERMISSIONS_POLICY, registerWebHosting, spaFallback, STRICT_TRANSPORT_SECURITY } from "../../../src/server/api/web-hosting.ts";
 import { SERVER_CSP } from "../../../src/shared/security/csp.ts";
 import { silentLogger } from "../../fixtures/pipeline/harness.ts";
 import { tempDataDir } from "../../tools/sqlite.ts";
@@ -13,7 +13,7 @@ afterEach(async () => {
   for (const app of apps.splice(0)) await app.close();
 });
 
-async function hostedApp() {
+async function hostedApp(options: { hsts?: boolean } = {}) {
   const root = tempDataDir("amber-web-");
   writeFileSync(join(root, "index.html"), "<!doctype html><div id=root></div>");
   mkdirSync(join(root, "assets"));
@@ -21,7 +21,7 @@ async function hostedApp() {
   writeFileSync(join(root, "favicon.svg"), "<svg/>");
   const app = Fastify();
   apps.push(app);
-  installSecurityHeaders(app);
+  installSecurityHeaders(app, options);
   installErrorHandling(app, silentLogger, { notFoundFallback: spaFallback });
   app.get("/api/health", async () => ({ status: "ok" }));
   await registerWebHosting(app, { root });
@@ -69,7 +69,29 @@ describe("server-mode web hosting", () => {
       expect(response.headers["content-security-policy"], url).toBe(SERVER_CSP);
       expect(response.headers["x-content-type-options"], url).toBe("nosniff");
       expect(response.headers["referrer-policy"], url).toBe("strict-origin-when-cross-origin");
+      expect(response.headers["x-frame-options"], url).toBe("DENY");
+      expect(response.headers["permissions-policy"], url).toBe(PERMISSIONS_POLICY);
+      // A loopback deployment may be plain http: no HSTS there.
+      expect(response.headers["strict-transport-security"], url).toBeUndefined();
     }
+  });
+
+  it("adds HSTS, without preload, only for a public deployment", async () => {
+    const app = await hostedApp({ hsts: true });
+    for (const url of ["/api/health", "/login", "/api/nope"]) {
+      const response = await app.inject({ method: "GET", url });
+      expect(response.headers["strict-transport-security"], url).toBe("max-age=31536000");
+    }
+    expect(STRICT_TRANSPORT_SECURITY).not.toMatch(/preload/u);
+  });
+
+  it("switches off only features Amber does not use, leaving fullscreen, clipboard, autoplay and picture-in-picture to the browser", () => {
+    const features = PERMISSIONS_POLICY.split(", ").map((entry) => {
+      expect(entry).toMatch(/^[a-z-]+=\(\)$/u);
+      return entry.slice(0, -3);
+    });
+    expect(features).toEqual(expect.arrayContaining(["camera", "microphone", "geolocation", "payment", "usb"]));
+    for (const used of ["fullscreen", "clipboard-read", "clipboard-write", "autoplay", "picture-in-picture"]) expect(features).not.toContain(used);
   });
 
   it("does not serve files outside the root or under /api", async () => {

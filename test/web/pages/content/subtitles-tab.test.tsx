@@ -155,6 +155,39 @@ describe("exporting a subtitled video in the desktop client", () => {
     expect(calls.filter((call) => call.method === "DELETE").map((call) => call.path)).toEqual(["/api/media/m1"]);
   });
 
+  it("exports in the server mode too, says the file is kept, and offers it to download without deleting it", async () => {
+    const { calls } = mockApi({ ...routes(), "GET /api/auth/me": { body: { userId: "u1", role: "admin", mode: "server", mustChangePassword: false } } });
+    renderApp(<ContentPage />, { route: "/contents/c1?tab=subtitles", path: "/contents/:id", mode: "server" });
+    const dialog = await openDialog();
+    expect(dialog.textContent).toContain("把字幕写进一个新的视频文件；完成后可以直接下载，文件也会保留在「功能设置 › 存储」中。");
+    expect(dialog.textContent).not.toContain("选择保存位置");
+    fireEvent.click(within(dialog).getByLabelText("双语"));
+    await waitFor(() => expect((within(dialog).getByTestId("burn-start") as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(within(dialog).getByTestId("burn-start"));
+    const state = await screen.findByTestId("burn-save-state");
+    await waitFor(() => expect(state.textContent).toContain("导出完成。文件保留在「功能设置 › 存储」中，不再需要时可在那里删除。"));
+    const download = within(state).getByTestId("burn-download");
+    expect(download.tagName).toBe("A");
+    expect(download.textContent).toBe("下载");
+    expect(download.getAttribute("href")).toBe("/api/media/m1/download");
+    expect(download.hasAttribute("download")).toBe(true);
+    // Nothing is saved through the shell and nothing is deleted: the browser cannot say when a download is done.
+    expect(fakeShell.saveBurnOutput).not.toHaveBeenCalled();
+    expect(calls.some((call) => call.path.endsWith("/save-grant") || call.method === "DELETE")).toBe(false);
+  });
+
+  it("asks the server mode for a cache when there is no video to export from", async () => {
+    mockApi({
+      ...routes(),
+      ...contentRoutes(contentDetail({ media: [] })),
+      "GET /api/auth/me": { body: { userId: "u1", role: "admin", mode: "server", mustChangePassword: false } },
+      "GET /api/contents/c1/transcript/revisions": routes()["GET /api/contents/c1/transcript/revisions"],
+    });
+    renderApp(<ContentPage />, { route: "/contents/c1?tab=subtitles", path: "/contents/:id", mode: "server" });
+    const dialog = await openDialog();
+    expect(within(dialog).getByTestId("burn-source-video").textContent).toBe("没有可用的视频：请先缓存视频。");
+  });
+
   it("keeps the product listed when the save dialog is cancelled", async () => {
     fakeShell.desktop = true;
     fakeShell.saveBurnOutput.mockResolvedValue(null);

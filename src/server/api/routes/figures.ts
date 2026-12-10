@@ -17,6 +17,7 @@ import type { FigureService, FigureUploadPart } from "../../application/figures.
 import { contentDisposition } from "../../domain/export/filename.ts";
 import { FileTooLargeError } from "../../ports/file-store.ts";
 import { principalOf } from "../auth.ts";
+import { abortStalledUpload } from "../upload-stall.ts";
 import { parseInput, sendValidated } from "../validation.ts";
 
 const idParamsSchema = z.object({ id: z.string().min(1).max(64) });
@@ -57,6 +58,7 @@ export function registerFigureRoutes(app: FastifyInstance, deps: { figures: Figu
     }
   };
   app.post("/api/contents/:id/figures/upload", { onSend: closeIfBodyUnread }, async (request, reply) => {
+    abortStalledUpload(request);
     const { id } = parseInput(idParamsSchema, request.params, "params");
     const multipart = request.parts({ limits: { fileSize: FIGURE_UPLOAD_MAX_BYTES, fieldSize: META_MAX_BYTES, parts: UPLOAD_MAX_PARTS } });
     async function* parts(): AsyncIterable<FigureUploadPart> {

@@ -4,6 +4,7 @@ import Database from "better-sqlite3";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { latestSchemaVersion, MIGRATIONS } from "../../src/server/adapters/sqlite/migrations.ts";
 import { openDatabase } from "../../src/server/adapters/sqlite/database.ts";
+import { DataDirLock } from "../../src/server/adapters/sqlite/data-dir-lock.ts";
 import { SqliteRepository } from "../../src/server/adapters/sqlite/repository.ts";
 import { ensureLocalUser } from "../../src/server/application/ensure-local-user.ts";
 import { ensureInstanceSettings } from "../../src/server/application/instance-settings.ts";
@@ -40,6 +41,15 @@ import { createExportStack, seedLibrary, settled, sha256Of } from "../fixtures/b
 import { countingExecutor, createHarness, LOCAL, waitFor, type Harness } from "../fixtures/pipeline/harness.ts";
 import { composeLocalStack, type ComposedLocalStack } from "../fixtures/server/composed-local-stack.ts";
 import { insertRow, tempDataDir } from "../tools/sqlite.ts";
+import { monotonicFactory } from "ulid";
+import { Argon2PasswordHasher } from "../../src/server/adapters/auth/server/password.ts";
+import { readSchemaVersion } from "../../src/server/adapters/sqlite/database.ts";
+import { compose, type Composition } from "../../src/server/compose.ts";
+import { runResetPasswordCommand, type ResetPasswordDeps } from "../../src/server/reset-password.ts";
+import { FAST_ARGON2 } from "../fixtures/server/server-app.ts";
+import { composeServerStack } from "../fixtures/server/composed-stack.ts";
+
+const newUlid = monotonicFactory();
 
 /** The offline restore, against archives forged the way an export writes them. */
 
@@ -424,18 +434,35 @@ describe("restore correctness", () => {
     expect(treeOf(target)).toEqual(before);
   });
 
-  it.each([
-    ["a newer format version", { formatVersion: 2 }],
-    ["a server-mode backup", { mode: "server" }],
-  ])("refuses %s as backup_invalid", async (_name, change) => {
+  it("refuses a newer format version as backup_invalid", async () => {
     const parts = exportParts(await sourceOf(), { includeOriginals: false, includeCache: false });
-    const archive = archiveOf(parts, archiveEntries({ ...parts, header: { ...parts.header, ...change } as never }));
+    const archive = archiveOf(parts, archiveEntries({ ...parts, header: { ...parts.header, formatVersion: 2 } as never }));
     const target = freshTarget();
     const before = treeOf(target);
     const report = applyRestore({ archive, dataDir: target });
     expect(report.ok ? undefined : report.error.code).toBe("backup_invalid");
     expect(inspectRestore(archive).ok).toBe(false);
     expect(treeOf(target)).toEqual(before);
+  });
+
+  it("refuses a backup of the other run mode in either direction, touching nothing", async () => {
+    const parts = exportParts(await sourceOf(), { includeOriginals: false, includeCache: false });
+    const serverArchive = archiveOf(parts, archiveEntries({ ...parts, header: { ...parts.header, mode: "server" } }));
+    const localArchive = archiveOf(parts);
+    for (const [archive, mode, backupMode] of [
+      [serverArchive, undefined, "server"],
+      [serverArchive, "local", "server"],
+      [localArchive, "server", "local"],
+    ] as const) {
+      const target = freshTarget();
+      const before = treeOf(target);
+      const report = applyRestore({ archive, dataDir: target, ...(mode === undefined ? {} : { mode }) });
+      expect(report.ok ? undefined : report.error).toMatchObject({ code: "invalid_request.backup_mode", details: { backupMode } });
+      expect(treeOf(target)).toEqual(before);
+    }
+    // The header itself is readable: the desktop client can say why before it restores anything.
+    const inspected = inspectRestore(serverArchive);
+    expect(inspected.ok ? inspected.header.mode : undefined).toBe("server");
   });
 });
 
@@ -485,6 +512,31 @@ describe("the restore command", () => {
     expect(await runRestoreCommand(["recover", "--data-dir", target, "--report", reportFile])).toBe(0);
     expect(JSON.parse(readFileSync(reportFile, "utf8"))).toEqual({ ok: true, outcome: "nothing_to_do" });
     expect(await runRestoreCommand(["apply", "--archive", archive, "--data-dir", target, "--report", reportFile])).toBe(1);
+  });
+
+  it("refuses to touch a data directory a running server holds, and goes ahead once it is free", async () => {
+    const source = await sourceOf();
+    const archive = archiveOf(exportParts(source, ALL));
+    const target = freshTarget();
+    const reportFile = join(tempDataDir("amber-report-"), "report.json");
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    try {
+      const lock = DataDirLock.acquire(target);
+      for (const argv of [
+        ["apply", "--archive", archive, "--data-dir", target, "--originals-dir", restoreSubdir(pickedDir()), "--report", reportFile],
+        ["recover", "--data-dir", target, "--report", reportFile],
+      ]) {
+        expect(await runRestoreCommand(argv), argv[0]).toBe(1);
+        expect(JSON.parse(readFileSync(reportFile, "utf8")), argv[0]).toMatchObject({ ok: false, error: { class: "conflict" } });
+      }
+      expect(existsSync(join(target, "tmp", "restore"))).toBe(false);
+      lock.release();
+      expect(await runRestoreCommand(["recover", "--data-dir", target, "--report", reportFile])).toBe(0);
+    } finally {
+      stderr.mockRestore();
+      stdout.mockRestore();
+    }
   });
 });
 
@@ -882,3 +934,146 @@ async function composeOn(dataDir: string): Promise<ComposedLocalStack> {
   await stack.composition.startBackground();
   return stack;
 }
+
+/**
+ * A server's backup end to end: exported through `/api` and downloaded, restored by the offline
+ * command into an empty data directory, given a password with `reset-password`, and served by
+ * a server started on it.
+ */
+describe("server backup → restore → reset-password → start", () => {
+  const ORIGIN = "https://amber.example";
+  const SESSION_COOKIE = /^(__Host-amber-session=[^;]+)/u;
+  const NEW_PASSWORD = "restored-placeholder-pw";
+
+  /** The real data directory lock and database behind a terminal that answers from a script. */
+  function resetDeps(answers: string[]): ResetPasswordDeps {
+    const queue = [...answers];
+    const next = (): Promise<string> => {
+      const answer = queue.shift();
+      return answer === undefined ? Promise.reject(new Error("no scripted answer")) : Promise.resolve(answer);
+    };
+    return {
+      terminal: { interactive: true, write: () => undefined, ask: next, askHidden: next },
+      hasher: new Argon2PasswordHasher(FAST_ARGON2),
+      hasDatabase: (dataDir) => existsSync(join(dataDir, "amber.db")),
+      lockDataDir: (dataDir) => DataDirLock.acquire(dataDir),
+      store: (dataDir) => ({
+        schemaVersion: () => ({ found: readSchemaVersion(join(dataDir, "amber.db")), latest: latestSchemaVersion(MIGRATIONS) }),
+        open: () => {
+          const { db } = openDatabase(join(dataDir, "amber.db"), { backupDir: join(dataDir, "backups") });
+          return { repository: new SqliteRepository(db), close: () => db.close() };
+        },
+      }),
+    };
+  }
+
+  async function composeServerOn(dataDir: string): Promise<Composition> {
+    const webRoot = tempDataDir("amber-restored-web-");
+    writeFileSync(join(webRoot, "index.html"), "<!doctype html><div id=root></div>");
+    return compose({
+      mode: "server",
+      dataDir,
+      binDir: dataDir,
+      logLevel: "error",
+      logDestination: { write: () => undefined },
+      env: { AMBER_LOW_WATER_FREE_GB: "0.001", AMBER_LOW_WATER_FREE_RATIO: "0" },
+      publicOrigin: ORIGIN,
+      trustedProxyCidrs: [],
+      webRoot,
+    });
+  }
+
+  it("restores the uploads into the data directory, refuses a desktop target, and the account logs in after reset-password", async () => {
+    const source = await composeServerStack();
+    let archive: string;
+    let upload: { assetId: string; bytes: Buffer; ref: string };
+    try {
+      await source.composition.startBackground();
+      const userId = source.composition.repository.withTransaction((scope) => scope.users.list()[0]?.id ?? "");
+      const contentId = newUlid();
+      const assetId = newUlid();
+      const ref = `assets/${userId}/${contentId}/${assetId}`;
+      const bytes = Buffer.from("a server upload, restored byte for byte");
+      mkdirSync(dirname(join(source.dataDir, ref)), { recursive: true });
+      writeFileSync(join(source.dataDir, ref), bytes);
+      const now = Date.now();
+      source.composition.repository.withTransaction((scope) => {
+        scope.contents.insert({ id: contentId, userId, source: { kind: "local" }, title: "服务端的一讲", processingStatus: "succeeded", createdAt: now, updatedAt: now });
+        scope.mediaAssets.insert({
+          id: assetId, userId, contentId, kind: "managed_upload", storageRef: ref, displayName: "一讲.webm", mimeType: "video/webm",
+          sizeBytes: bytes.length, fingerprint: `sha256:${sha256Of(bytes)}`, availability: "available", retentionPolicy: "keep", createdAt: now,
+        });
+      });
+      upload = { assetId, bytes, ref };
+      const started = await source.send({ method: "POST", url: "/api/backup/exports", payload: { includeOriginals: true, includeCache: false } }, source.adminCookie);
+      const jobId = (started.json() as { jobId: string }).jobId;
+      let downloadPath: string | undefined;
+      const deadline = Date.now() + 10_000;
+      while (downloadPath === undefined) {
+        const job = (await source.send({ method: "GET", url: `/api/backup/exports/${jobId}` }, source.adminCookie)).json() as { status: string; result?: { downloadPath?: string } };
+        if (job.status === "failed" || job.status === "cancelled") throw new Error(`export ${job.status}`);
+        downloadPath = job.result?.downloadPath;
+        if (Date.now() > deadline) throw new Error("export did not finish");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      const downloaded = await source.send({ method: "GET", url: downloadPath }, source.adminCookie);
+      expect(downloaded.statusCode).toBe(200);
+      archive = join(tempDataDir("amber-server-backup-"), "server.amberbackup");
+      writeFileSync(archive, downloaded.rawPayload);
+    } finally {
+      await source.close();
+    }
+
+    // A desktop data directory refuses it, and the command names the mismatch.
+    const desktopTarget = tempDataDir("amber-server-to-desktop-");
+    const desktopReport = join(tempDataDir("amber-report-"), "report.json");
+    expect(await runRestoreCommand(["apply", "--archive", archive, "--data-dir", desktopTarget, "--report", desktopReport])).toBe(1);
+    expect(JSON.parse(readFileSync(desktopReport, "utf8"))).toMatchObject({ ok: false, error: { code: "invalid_request.backup_mode", details: { backupMode: "server" } } });
+    expect(readdirSync(desktopTarget)).toEqual([]);
+    expect(await runRestoreCommand(["apply", "--archive", archive, "--data-dir", desktopTarget, "--mode", "client", "--report", desktopReport])).toBe(2);
+
+    const dataDir = join(tempDataDir("amber-server-restored-"), "data");
+    const reportFile = join(tempDataDir("amber-report-"), "report.json");
+    const progress = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    try {
+      expect(await runRestoreCommand(["apply", "--archive", archive, "--data-dir", dataDir, "--mode", "server", "--report", reportFile])).toBe(0);
+    } finally {
+      progress.mockRestore();
+    }
+    const report = restoreApplyReportSchema.parse(JSON.parse(readFileSync(reportFile, "utf8")));
+    expect(report).toMatchObject({ ok: true, restored: { contents: 1, originals: 1, missingOriginals: 0 }, originalsDir: null });
+    expect(readFileSync(join(dataDir, upload.ref)).equals(upload.bytes)).toBe(true);
+    const restoredDb = new Database(join(dataDir, "amber.db"), { readonly: true });
+    try {
+      expect(restoredDb.prepare("SELECT storage_ref AS ref, availability FROM media_asset WHERE id = ?").get(upload.assetId)).toEqual({ ref: upload.ref, availability: "available" });
+    } finally {
+      restoredDb.close();
+    }
+
+    // The backup carries no credential: the server refuses to start until reset-password ran.
+    await expect(composeServerOn(dataDir)).rejects.toThrow(/reset-password/u);
+    expect(await runResetPasswordCommand(["--data-dir", dataDir], resetDeps(["y", "restored-admin", NEW_PASSWORD, NEW_PASSWORD]))).toBe(0);
+
+    const restored = await composeServerOn(dataDir);
+    try {
+      await restored.startBackground();
+      const send = (request: { method: "GET" | "POST"; url: string; payload?: unknown }, cookie?: string) =>
+        restored.app.inject({
+          method: request.method,
+          url: request.url,
+          headers: { "x-amber-request": "1", origin: ORIGIN, ...(cookie === undefined ? {} : { cookie }), ...(request.payload === undefined ? {} : { "content-type": "application/json" }) },
+          ...(request.payload === undefined ? {} : { payload: JSON.stringify(request.payload) }),
+        });
+      const login = await send({ method: "POST", url: "/api/auth/login", payload: { username: "restored-admin", password: NEW_PASSWORD } });
+      expect(login.statusCode).toBe(200);
+      const header = login.headers["set-cookie"];
+      const cookie = (Array.isArray(header) ? header : [String(header)]).map((value) => SESSION_COOKIE.exec(value)?.[1]).find((value) => value !== undefined) ?? "";
+      expect((await send({ method: "GET", url: `/api/contents/${upload.ref.split("/")[2]}` }, cookie)).statusCode).toBe(200);
+      const played = await send({ method: "GET", url: `/api/media/${upload.assetId}` }, cookie);
+      expect(played.statusCode).toBe(200);
+      expect(played.rawPayload.equals(upload.bytes)).toBe(true);
+    } finally {
+      await restored.shutdown();
+    }
+  }, 60_000);
+});

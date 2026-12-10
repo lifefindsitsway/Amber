@@ -14,7 +14,6 @@ const HTTP_STATUS: Partial<Record<ErrorClass, number>> = {
   rate_limited: 429,
   media_too_large: 413,
   disk_low: 507,
-  storage_quota_exceeded: 507,
   internal: 500,
 };
 const BUSINESS_STATUS = 422;

@@ -7,10 +7,10 @@ import { mockApi, renderApp } from "../../fixtures/web/render.tsx";
 const ME = { userId: "u1", username: "admin", role: "admin", mode: "server", mustChangePassword: false };
 
 describe("AccountPasswordPage", () => {
-  it("names the account and changes the password", async () => {
+  it("names the account without its role and changes the password", async () => {
     const { calls } = mockApi({ "GET /api/auth/me": { body: ME }, "POST /api/auth/change-password": { body: ME } });
     renderApp(<AccountPasswordPage />, { route: "/account/password", path: "/account/password", mode: "server" });
-    expect((await screen.findByTestId("password-page-account")).textContent).toBe("当前账号admin管理员");
+    expect((await screen.findByTestId("password-page-account")).textContent).toBe("当前账号admin");
     expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("修改密码");
     expect(screen.queryByRole("button", { name: "登出" })).toBeNull();
     fireEvent.change(screen.getByLabelText("当前密码"), { target: { value: "old-password-123" } });

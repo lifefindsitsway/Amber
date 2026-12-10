@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { CACHE_SCRATCH_DIR } from "../../shared/app-identity.ts";
 import type { MediaAssetKind } from "../../shared/enums.ts";
 import { amberError } from "../domain/errors.ts";
-import type { AtomicWriteSource, FileStore, StoredFile, WriteAtomicOptions } from "../ports/file-store.ts";
+import type { AtomicWriteSource, FileStore, OpenedFile, StoredFile, WriteAtomicOptions } from "../ports/file-store.ts";
 import { SWAP_RECORD_FILE, syncDirectory } from "./cache-swap.ts";
 
 /**
@@ -134,6 +134,10 @@ export class CacheFileStore implements FileStore {
 
   stat(ref: string): Promise<{ sizeBytes: number } | null> {
     return this.store.stat(ref);
+  }
+
+  open(ref: string): Promise<OpenedFile | null> {
+    return this.store.open(ref);
   }
 
   digest(ref: string): Promise<string | null> {

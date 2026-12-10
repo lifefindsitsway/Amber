@@ -68,6 +68,17 @@ export function createLogger(sink: StructuredLogSink): Logger {
   };
 }
 
+/**
+ * Paths whose whole query is left out of request logs: the relayed stream's query names its
+ * play session and, in the desktop client, the ticket that admits it.
+ */
+const QUERY_DROPPED_PATH = /^\/api\/contents\/[^/?#]+\/stream(?:[?#]|$)/u;
+
+/** The URL as a request log shows it. */
+export function loggedUrl(url: string): string {
+  return QUERY_DROPPED_PATH.test(url) ? (url.split(/[?#]/u)[0] ?? "") : redactText(url);
+}
+
 interface LoggedRequest {
   method: string;
   url: string;
@@ -96,7 +107,7 @@ export function httpLoggerOptions(options: { level: string; destination: { write
     serializers: {
       req: (request: LoggedRequest) => ({
         method: request.method,
-        url: redactText(request.url),
+        url: loggedUrl(request.url),
         headers: redactFields(request.headers),
       }),
       res: (reply: { statusCode: number }) => ({ statusCode: reply.statusCode }),

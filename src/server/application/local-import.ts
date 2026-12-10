@@ -31,7 +31,7 @@ import { createTask } from "../pipeline/task-state.ts";
 import { readableFileSize, verifyFileGrant } from "./local-file-access.ts";
 import { freezePromptRefs } from "./prompts.ts";
 import { jsonRequestDigest, multipartRequestDigest, runIdempotent, type IdempotentResult } from "./idempotency.ts";
-import type { QuotaReservation, StorageQuota } from "./storage-quota.ts";
+import { UPLOAD_DISK_CHECK_BYTES } from "./content-pack-jobs.ts";
 import { asrModelRefForSubmission, diarizationForSubmission, type AsrDescriptorSource } from "./settings.ts";
 import { prepareInitialSubtitle, writeInitialSubtitle, type InitialSubtitle } from "./subtitle-import.ts";
 import { resolveTemplateRef } from "./summary-templates.ts";
@@ -63,8 +63,6 @@ export interface LocalImportServiceOptions {
   settings: InstanceSettingsSource;
   /** The ASR providers' descriptors, for checking a speaker identification request against the chosen model; the shared presets by default. */
   asrDescriptors?: AsrDescriptorSource;
-  /** Per-user storage limits of uploads; without it uploads are bounded by the disk watermark only. */
-  quota?: StorageQuota;
   /** Local mode only: the verifier of file dialog grants. */
   grants?: FileGrantVerifier;
   /** Streaming limit of the media part; `MAX_UPLOAD_GB` unless a test lowers it. */
@@ -166,20 +164,14 @@ export class LocalImportService {
   async upload(principal: RequestPrincipal, parts: AsyncIterable<UploadPart>, idempotencyKey?: string): Promise<IdempotentResult<ImportResponse>> {
     const owner = principal.userId;
     const replay = await this.checkDiskUnlessReplay(owner, UPLOAD_ROUTE, idempotencyKey);
-    const reservation = replay ? undefined : await this.options.quota?.begin(owner);
-    try {
-      return await this.receiveUpload(owner, parts, idempotencyKey, reservation);
-    } finally {
-      // Committed bytes are now counted on disk; an abandoned upload left nothing behind.
-      reservation?.release();
-    }
+    return this.receiveUpload(owner, parts, idempotencyKey, !replay);
   }
 
   private async receiveUpload(
     owner: string,
     parts: AsyncIterable<UploadPart>,
     idempotencyKey: string | undefined,
-    reservation: QuotaReservation | undefined,
+    watchDisk: boolean,
   ): Promise<IdempotentResult<ImportResponse>> {
     let settings: ImportSettings = importSettingsSchema.parse({});
     let allowDuplicate = false;
@@ -225,7 +217,7 @@ export class LocalImportService {
           });
           continue;
         }
-        written = await this.receiveMedia(owner, part.filename, reservation === undefined ? part.stream : reservation.meter(part.stream));
+        written = await this.receiveMedia(owner, part.filename, part.stream, watchDisk);
       }
       if (written === undefined) {
         throw invalid("file", "the media part is missing");
@@ -361,16 +353,30 @@ export class LocalImportService {
     }
   }
 
-  private async receiveMedia(owner: string, filename: string | undefined, stream: AsyncIterable<Uint8Array>): Promise<{ ref: string; asset: MediaAsset }> {
+  /**
+   * Writes the media part. With `watchDisk` (any upload that is not an idempotent replay)
+   * the disk watermark, the data directory cap included, is checked again every
+   * `UPLOAD_DISK_CHECK_BYTES` and once more before the commit: concurrent uploads that all
+   * passed the check at their start overshoot by at most that much each.
+   */
+  private async receiveMedia(
+    owner: string,
+    filename: string | undefined,
+    stream: AsyncIterable<Uint8Array>,
+    watchDisk: boolean,
+  ): Promise<{ ref: string; asset: MediaAsset }> {
     const contentId = this.newId();
     const assetId = this.newId();
     const ref = assetRef({ userId: owner, contentId, id: assetId });
     let probe: MediaProbe | undefined;
     let stored;
     try {
-      stored = await this.options.files.writeAtomic(ref, stream, {
+      stored = await this.options.files.writeAtomic(ref, watchDisk ? this.watchedForDiskLow(stream) : stream, {
         maxBytes: this.maxUploadBytes,
         beforeCommit: async (partial) => {
+          if (watchDisk) {
+            await this.throwIfDiskLow("disk below the low-water mark before an upload commits");
+          }
           probe = await this.probeAsHeavyJob(owner, partial);
         },
       });
@@ -412,6 +418,25 @@ export class LocalImportService {
     return heavy === undefined ? work() : heavy.run({ key: `foreground:${owner}`, createdAt: this.now() }, signal, work);
   }
 
+  private async *watchedForDiskLow(stream: AsyncIterable<Uint8Array>): AsyncIterable<Uint8Array> {
+    let sinceCheck = 0;
+    for await (const chunk of stream) {
+      sinceCheck += chunk.length;
+      if (sinceCheck >= UPLOAD_DISK_CHECK_BYTES) {
+        sinceCheck = 0;
+        await this.throwIfDiskLow("disk below the low-water mark during an upload");
+      }
+      yield chunk;
+    }
+  }
+
+  private async throwIfDiskLow(message: string): Promise<void> {
+    const low = await diskLowError(this.options.disk, this.options.settings.effective());
+    if (low !== undefined) {
+      throw new AmberError(low, message);
+    }
+  }
+
   /** Returns whether the request replays a stored one. */
   private async checkDiskUnlessReplay(owner: string, route: string, key: string | undefined): Promise<boolean> {
     // A replay answers even while new work is paused, so it is checked before the watermark.
@@ -419,10 +444,7 @@ export class LocalImportService {
     if (replay !== undefined) {
       return true;
     }
-    const low = await diskLowError(this.options.disk, this.options.settings.effective());
-    if (low !== undefined) {
-      throw new AmberError(low, "disk below the low-water mark");
-    }
+    await this.throwIfDiskLow("disk below the low-water mark");
     return false;
   }
 

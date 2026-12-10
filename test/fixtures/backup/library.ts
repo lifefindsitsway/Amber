@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { HmacFileGrantVerifier, signFileGrant } from "../../../src/server/adapters/file-grant/hmac-file-grant.ts";
 import { TarBackupArchiveWriter } from "../../../src/server/adapters/backup/archive-writer.ts";
 import { SqliteBackupStore } from "../../../src/server/adapters/sqlite/backup-store.ts";
-import { BackupExportService } from "../../../src/server/application/backup-export.ts";
+import { BackupExportService, SERVER_BACKUP_EXPORT_REF } from "../../../src/server/application/backup-export.ts";
 import { NoteService } from "../../../src/server/application/notes.ts";
 import type { MediaAsset } from "../../../src/server/domain/media-asset.ts";
 import type { BackupArchiveWriter } from "../../../src/server/ports/backup.ts";
@@ -115,19 +115,66 @@ export interface ExportStack {
   grant(path: string, purpose?: FileGrant["purpose"], expiresAt?: number): FileGrant;
 }
 
+/**
+ * An upload of a server library: a `managed_upload` original stored in the data directory under
+ * its asset ref, beside the Content's other media.
+ */
+export async function seedUpload(h: Harness, contentId: string, displayName = "第二讲 上传.webm"): Promise<{ assetId: string; ref: string; bytes: Buffer }> {
+  const assetId = h.newId();
+  const ref = `assets/${LOCAL.userId}/${contentId}/${assetId}`;
+  const bytes = randomBytes(3072);
+  const stored = await h.media.data.writeAtomic(ref, bytes);
+  h.repository.withTransaction((scope) =>
+    scope.mediaAssets.insert({
+      id: assetId,
+      userId: LOCAL.userId,
+      contentId,
+      kind: "managed_upload",
+      storageRef: ref,
+      displayName,
+      mimeType: "video/webm",
+      sizeBytes: bytes.length,
+      fingerprint: stored.digest,
+      availability: "available",
+      retentionPolicy: "keep",
+      createdAt: 1,
+    }),
+  );
+  return { assetId, ref, bytes };
+}
+
 export function createExportStack(
   h: Harness,
-  options: { writer?: BackupArchiveWriter; freeBytes?: (path: string) => number; chat?: { hasAnyInflight(): boolean } } = {},
+  options: {
+    writer?: BackupArchiveWriter;
+    freeBytes?: (path: string) => number;
+    chat?: { hasAnyInflight(): boolean };
+    /** Server mode: uploads are the originals and the archive waits in the data directory. */
+    server?: boolean;
+    now?: () => number;
+  } = {},
 ): ExportStack {
   const key = randomBytes(32);
-  const store = new SqliteBackupStore({ db: h.db, file: h.file });
+  const store = new SqliteBackupStore({ db: h.db, file: h.file, originalKind: options.server === true ? "managed_upload" : "external_local" });
+  const server =
+    options.server === true
+      ? {
+          files: {
+            pathOf: (ref: string) => h.media.data.pathOf(ref),
+            open: (ref: string) => h.media.data.open(ref),
+            remove: (ref: string) => h.media.data.remove(ref),
+            diskUsage: () => h.disk.diskUsage(),
+          },
+          settings: h.settings,
+        }
+      : undefined;
   const ready = { value: true };
-  const exportDir = join(h.dir, "tmp", "export");
+  const exportDir = h.media.data.pathOf(SERVER_BACKUP_EXPORT_REF);
   const service = new BackupExportService({
     repository: h.repository,
     store,
     writer: options.writer ?? new TarBackupArchiveWriter(),
-    grants: new HmacFileGrantVerifier(key),
+    ...(server === undefined ? { grants: new HmacFileGrantVerifier(key) } : { server }),
     gate: h.gate,
     cache: h.media.cache,
     chat: options.chat ?? h.chat,
@@ -136,6 +183,7 @@ export function createExportStack(
     version: "0.0.0-test",
     logger: silentLogger,
     newId: h.newId,
+    ...(options.now === undefined ? {} : { now: options.now }),
     ...(options.freeBytes === undefined ? {} : { freeBytes: options.freeBytes }),
   });
   return {

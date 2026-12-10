@@ -189,20 +189,24 @@ function useCard(): (status: NetworkStatusDto | undefined, line: Line, now: numb
 
 const MESSAGE_CLASS: Readonly<Record<"warn" | "danger" | "unknown", string>> = { warn: "text-warn", danger: "text-danger", unknown: "text-ink" };
 
-/** The tooltip's content: a small card titled 网络, its problem (if any) above label and value rows. */
+/**
+ * The tooltip's content: a small card titled 网络, its problem (if any) above label and value
+ * rows. It is as wide as its rows need, with each value right after its label; a long message
+ * or address wraps within the cap instead of widening the card.
+ */
 function NetworkCard(props: { card: Card }) {
   const { t } = useTranslation();
   const { card } = props;
   return (
-    <span className="flex w-56 flex-col gap-1.5" data-testid="sidebar-network-card">
+    <span className="flex w-max min-w-32 max-w-60 flex-col gap-1" data-testid="sidebar-network-card">
       <span className="font-medium">{t("network.card.title")}</span>
       {card.message === undefined ? null : <span className={`leading-snug ${MESSAGE_CLASS[card.message.tone]}`}>{card.message.text}</span>}
       {card.rows.length === 0 ? null : (
-        <span className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 border-t border-line pt-1.5">
+        <span className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 border-t border-line pt-1">
           {card.rows.map((row) => (
             <Fragment key={row.label}>
               <span className="text-muted">{row.label}</span>
-              <span className={`text-right break-all tabular-nums ${row.tone === "danger" ? "text-danger" : ""}`}>{row.value}</span>
+              <span className={`break-all tabular-nums ${row.tone === "danger" ? "text-danger" : ""}`}>{row.value}</span>
             </Fragment>
           ))}
         </span>

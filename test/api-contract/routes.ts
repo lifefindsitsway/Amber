@@ -14,10 +14,10 @@ const BOTH: readonly RunModeName[] = ["server", "local"];
 
 /**
  * Every `/api` route of both run modes, grouped by resource. `server` routes exist only in the
- * multi-user server (password login and setup, uploads, media streaming to the browser, QR
- * login, storage quotas, administration); `local` routes exist only behind the desktop client
- * (local-file import, burn, media caching and relinking, save grants, the cache location,
- * browser cookie import, system activity and maintenance, backup). The host-browser login and
+ * single-user server (password login and setup, uploads, media files and downloads to the
+ * browser, QR login, the network allowlist); `local` routes exist only behind the desktop client
+ * (local-file import, relinking, save grants, changing the cache location, browser cookie
+ * import, system activity and maintenance, restore readiness). The host-browser login and
  * reading the host's browser exist in the server only while its host-browser switch is in effect.
  */
 export const API_ROUTES: readonly ApiRoute[] = [
@@ -181,23 +181,28 @@ export const API_ROUTES: readonly ApiRoute[] = [
   // export
   { method: "POST", path: "/contents/:id/export", modes: BOTH },
   { method: "POST", path: "/collections/:id/export", modes: BOTH },
-  { method: "POST", path: "/contents/:id/burn", modes: ["local"] },
+  { method: "POST", path: "/contents/:id/burn", modes: BOTH },
+  { method: "POST", path: "/contents/:id/stream-session", modes: BOTH },
+  { method: "GET", path: "/contents/:id/stream", modes: BOTH },
+  { method: "HEAD", path: "/contents/:id/stream", modes: BOTH },
   { method: "GET", path: "/fonts/subtitle", modes: BOTH },
   { method: "GET", path: "/fonts/reader/:face", modes: BOTH },
   // media
   { method: "GET", path: "/media/:assetId", modes: ["server"] },
   { method: "HEAD", path: "/media/:assetId", modes: ["server"] },
-  { method: "GET", path: "/contents/:id/cache-media/qualities", modes: ["local"] },
-  { method: "POST", path: "/contents/:id/cache-media/inspect", modes: ["local"] },
-  { method: "POST", path: "/contents/:id/cache-media", modes: ["local"] },
+  { method: "GET", path: "/media/:assetId/download", modes: ["server"] },
+  { method: "HEAD", path: "/media/:assetId/download", modes: ["server"] },
+  { method: "GET", path: "/contents/:id/cache-media/qualities", modes: BOTH },
+  { method: "POST", path: "/contents/:id/cache-media/inspect", modes: BOTH },
+  { method: "POST", path: "/contents/:id/cache-media", modes: BOTH },
   { method: "DELETE", path: "/media/:assetId", modes: BOTH },
   { method: "PUT", path: "/media/:assetId/relink", modes: ["local"] },
-  { method: "GET", path: "/media/burn-outputs", modes: ["local"] },
+  { method: "GET", path: "/media/burn-outputs", modes: BOTH },
   { method: "POST", path: "/media/:assetId/save-grant", modes: ["local"] },
-  { method: "GET", path: "/media/cache-location", modes: ["local"] },
-  { method: "PUT", path: "/media/cache-location", modes: ["local"] },
-  { method: "POST", path: "/media/cache-location/holds/:assetId/keep", modes: ["local"] },
-  { method: "POST", path: "/media/cache-location/holds/:assetId/restore", modes: ["local"] },
+  { method: "GET", path: "/media/cache-location", modes: BOTH },
+  { method: "PUT", path: "/media/cache-location", modes: BOTH },
+  { method: "POST", path: "/media/cache-location/holds/:assetId/keep", modes: BOTH },
+  { method: "POST", path: "/media/cache-location/holds/:assetId/restore", modes: BOTH },
   // summary templates
   { method: "GET", path: "/summary-templates", modes: BOTH },
   { method: "POST", path: "/summary-templates", modes: BOTH },
@@ -258,14 +263,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
   { method: "GET", path: "/usage/activities", modes: BOTH },
   { method: "GET", path: "/usage/calls", modes: BOTH },
   { method: "GET", path: "/usage/cache-observed", modes: BOTH },
-  { method: "GET", path: "/storage", modes: ["server"] },
   // admin
-  { method: "GET", path: "/admin/users", modes: ["server"] },
-  { method: "POST", path: "/admin/users", modes: ["server"] },
-  { method: "PATCH", path: "/admin/users/:id", modes: ["server"] },
-  { method: "POST", path: "/admin/users/:id/reset-password", modes: ["server"] },
-  { method: "DELETE", path: "/admin/users/:id", modes: ["server"] },
-  { method: "GET", path: "/admin/storage", modes: ["server"] },
   { method: "GET", path: "/admin/network-allowlist", modes: ["server"] },
   { method: "PUT", path: "/admin/network-allowlist", modes: ["server"] },
   { method: "POST", path: "/admin/credentials/reset", modes: BOTH },
@@ -275,10 +273,13 @@ export const API_ROUTES: readonly ApiRoute[] = [
   { method: "GET", path: "/system/activity", modes: ["local"] },
   { method: "POST", path: "/system/maintenance", modes: ["local"] },
   { method: "DELETE", path: "/system/maintenance", modes: ["local"] },
+  { method: "GET", path: "/system/update-check", modes: ["server"] },
   // backup
-  { method: "POST", path: "/backup/estimate", modes: ["local"] },
-  { method: "POST", path: "/backup/exports", modes: ["local"] },
-  { method: "GET", path: "/backup/exports/:id", modes: ["local"] },
-  { method: "POST", path: "/backup/exports/:id/cancel", modes: ["local"] },
+  { method: "POST", path: "/backup/estimate", modes: BOTH },
+  { method: "POST", path: "/backup/exports", modes: BOTH },
+  { method: "GET", path: "/backup/exports/:id", modes: BOTH },
+  { method: "POST", path: "/backup/exports/:id/cancel", modes: BOTH },
+  { method: "GET", path: "/backup/exports/:id/file", modes: ["server"] },
+  { method: "HEAD", path: "/backup/exports/:id/file", modes: ["server"] },
   { method: "GET", path: "/backup/restore-readiness", modes: ["local"] },
 ];

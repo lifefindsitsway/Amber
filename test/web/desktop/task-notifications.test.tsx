@@ -1,8 +1,8 @@
 import { render } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiClient } from "../../../src/web/api/client.ts";
 import { ApiProvider, createQueryClient } from "../../../src/web/api/context.tsx";
-import { useTaskNotifications } from "../../../src/web/desktop/task-notifications.ts";
+import { resetBrowserPermissionAsked, useTaskNotifications } from "../../../src/web/desktop/task-notifications.ts";
 import { fakeShell } from "../../fixtures/web/desktop-bridge.ts";
 
 const plugin = vi.hoisted(() => ({
@@ -57,10 +57,10 @@ beforeEach(() => {
   plugin.requestPermission.mockResolvedValue("granted");
 });
 
-async function mounted(): Promise<(type: string, task: object) => void> {
+async function mounted(mode: "local" | "server" = "local"): Promise<(type: string, task: object) => void> {
   const { opened, frame } = stream();
   render(
-    <ApiProvider client={new ApiClient({ baseUrl: "" }, "local")} queryClient={createQueryClient()}>
+    <ApiProvider client={new ApiClient({ baseUrl: "" }, mode)} queryClient={createQueryClient()}>
       <Notifier />
     </ApiProvider>,
   );
@@ -99,5 +99,81 @@ describe("useTaskNotifications", () => {
     const frame = await mounted();
     frame("task.finished", { ...TASK, kind: "retranscribe", comparison: true, statusProjection: "failed", finishedAt: 2 });
     await vi.waitFor(() => expect(plugin.sendNotification).toHaveBeenCalledWith({ title: "第一讲", body: "对比转录：失败" }));
+  });
+
+  describe("in server mode", () => {
+    /** A stand-in for the browser's Notification: records what was shown and answers the permission prompt. */
+    function browserNotifications(initial: NotificationPermission, answer: NotificationPermission) {
+      const shown: Array<{ title: string; body: string | undefined }> = [];
+      const requestPermission = vi.fn(async () => {
+        Fake.permission = answer;
+        return answer;
+      });
+      class Fake {
+        static permission: NotificationPermission = initial;
+        static requestPermission = requestPermission;
+        constructor(title: string, options?: NotificationOptions) {
+          shown.push({ title, body: options?.body });
+        }
+      }
+      vi.stubGlobal("Notification", Fake);
+      vi.stubGlobal("isSecureContext", true);
+      return { shown, requestPermission };
+    }
+
+    /** Whether the user has just interacted with the page, as the browser reports it. */
+    function userActive(isActive: boolean) {
+      vi.stubGlobal("navigator", { ...navigator, userActivation: { isActive, hasBeenActive: isActive } });
+    }
+
+    beforeEach(() => {
+      fakeShell.desktop = false;
+      resetBrowserPermissionAsked();
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    });
+
+    it("asks for permission once, when a task is submitted with a user gesture, never when it finishes", async () => {
+      vi.spyOn(document, "hasFocus").mockReturnValue(false);
+      const browser = browserNotifications("default", "granted");
+      userActive(false);
+      const frame = await mounted("server");
+      frame("task.updated", { ...TASK, statusProjection: "running" });
+      frame("task.finished", { ...TASK, statusProjection: "succeeded", finishedAt: 2 });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(browser.requestPermission).not.toHaveBeenCalled();
+      expect(browser.shown).toEqual([]);
+      userActive(true);
+      frame("task.updated", { ...TASK, statusProjection: "queued" });
+      frame("task.updated", { ...TASK, statusProjection: "running" });
+      await vi.waitFor(() => expect(browser.requestPermission).toHaveBeenCalledTimes(1));
+    });
+
+    it("shows a browser notification while the window is not focused once permission is granted", async () => {
+      const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+      const browser = browserNotifications("granted", "granted");
+      const frame = await mounted("server");
+      frame("task.finished", { ...TASK, statusProjection: "succeeded", finishedAt: 2 });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(browser.shown).toEqual([]);
+      focus.mockReturnValue(false);
+      frame("task.finished", { ...TASK, statusProjection: "succeeded", finishedAt: 2 });
+      await vi.waitFor(() => expect(browser.shown).toEqual([{ title: "第一讲", body: "导出字幕视频：已完成" }]));
+      expect(browser.requestPermission).not.toHaveBeenCalled();
+      expect(plugin.sendNotification).not.toHaveBeenCalled();
+    });
+
+    it("shows nothing when the browser refuses", async () => {
+      vi.spyOn(document, "hasFocus").mockReturnValue(false);
+      const browser = browserNotifications("denied", "denied");
+      const frame = await mounted("server");
+      frame("task.finished", { ...TASK, statusProjection: "failed", finishedAt: 2 });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(browser.shown).toEqual([]);
+      expect(browser.requestPermission).not.toHaveBeenCalled();
+    });
   });
 });

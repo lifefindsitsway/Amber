@@ -4,6 +4,7 @@ import {
   combinedH264Streams,
   isPlayableVideo,
   metadataOf,
+  onlineStreamOf,
   parseJsonBody,
   qualitiesOf,
   readDetailResponse,
@@ -181,6 +182,34 @@ describe("video detail", () => {
     expect(streamFor(detail, { maxHeight: 720 })?.tier).toBe(720);
     expect(streamFor(detail, { maxHeight: 360 })?.tier).toBe(720);
     expect(streamFor(detail, { maxHeight: 2160 })?.tier).toBe(1080);
+  });
+
+  it("picks the online stream within the online tier cap, a portrait 1080x1920 as 1080, never falling back", () => {
+    const detail = recorded();
+    expect(onlineStreamOf(detail)).toMatchObject({ tier: 1080, width: 1920, height: 1080 });
+    expect(onlineStreamOf(detail)?.urls[0]).toContain("/normal_1080_0-mp4/");
+    const gears = (entries: Array<{ gear: string; width?: number; height?: number }>) =>
+      recorded((raw) => {
+        const all = video(raw)["bit_rate"] as Array<Record<string, unknown>>;
+        video(raw)["bit_rate"] = entries.map(({ gear, width, height }) => {
+          const entry = structuredClone(all.find((candidate) => `${candidate["gear_name"]}:${candidate["format"]}` === gear) as Record<string, unknown>);
+          const address = entry["play_addr"] as Record<string, unknown>;
+          if (width === undefined) delete address["width"];
+          else address["width"] = width;
+          if (height === undefined) delete address["height"];
+          else address["height"] = height;
+          return entry;
+        });
+      });
+    // Portrait: 1080x1920 is the 1080 tier and fits; 1440x2560 does not, and the 720 tier is taken instead.
+    expect(onlineStreamOf(gears([{ gear: "normal_1080_0:mp4", width: 1080, height: 1920 }]))).toMatchObject({ tier: 1080, width: 1080, height: 1920 });
+    expect(onlineStreamOf(gears([{ gear: "normal_1080_0:mp4", width: 1440, height: 2560 }, { gear: "normal_720_0:mp4", width: 720, height: 1280 }]))).toMatchObject({ tier: 720, height: 1280 });
+    // Only a stream above the cap, or streams without a picture size, or only H.265 / video-only ones: none.
+    expect(onlineStreamOf(gears([{ gear: "normal_1080_0:mp4", width: 2160, height: 3840 }]))).toBeUndefined();
+    expect(onlineStreamOf(gears([{ gear: "normal_1080_0:mp4" }, { gear: "normal_720_0:mp4", width: 1280 }]))).toBeUndefined();
+    expect(onlineStreamOf(gears([{ gear: "adapt_lowest_1080_1:mp4", width: 1920, height: 1080 }, { gear: "normal_1080_0:dash", width: 1920, height: 1080 }]))).toBeUndefined();
+    // The cache selection is unchanged: a height cap still falls back to the lowest tier there is.
+    expect(streamFor(gears([{ gear: "normal_1080_0:mp4", width: 2160, height: 3840 }]), { maxHeight: 1080 })?.tier).toBe(2160);
   });
 
   it("offers the separate sound stream first and the smallest combined stream as the fallback", () => {

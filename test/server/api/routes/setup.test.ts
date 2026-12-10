@@ -86,9 +86,19 @@ describe("/api/setup", () => {
   it("has no token to accept when the instance was preset", async () => {
     const s = await createServerApp();
     open.push(s);
+    // No account yet, but no wizard either (as when the start-up preset is still to come).
+    s.h.db.prepare("DELETE FROM user").run();
     expect((await s.app.inject({ method: "GET", url: "/api/setup" })).statusCode).toBe(401);
     await s.addUser("preset", { role: "admin" });
     expect((await s.app.inject({ method: "GET", url: "/api/setup" })).json()).toEqual({ initialized: true });
     expect((await setup(s, "anything")).statusCode).toBe(409);
+  });
+
+  it("counts any account as set up, even one without a login credential", async () => {
+    const s = await wizard();
+    s.h.db.prepare("INSERT INTO user (id, role, status, created_at) VALUES ('acct-1', 'admin', 'active', 1)").run();
+    expect((await s.app.inject({ method: "GET", url: "/api/setup" })).json()).toEqual({ initialized: true });
+    expect((await setup(s, s.token)).statusCode).toBe(409);
+    expect(s.h.db.prepare("SELECT count(*) AS n FROM user").get()).toEqual({ n: 1 });
   });
 });

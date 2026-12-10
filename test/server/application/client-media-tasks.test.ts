@@ -597,6 +597,8 @@ describe("ClientMediaTaskService.burn, styled exports", () => {
   it("needs room for an output the size of the source beyond the low-water mark", async () => {
     const { h, service } = setup();
     const { fixture, assetId, body } = styled(h);
+    // Free space is the binding limit here: the data directory stays well below its cap.
+    h.disk.usage = { usedBytes: 1 * BYTES_PER_GB, freeBytes: 20 * BYTES_PER_GB, totalBytes: 1000 * BYTES_PER_GB };
     const free = h.disk.usage.freeBytes;
     const settings = h.settings.effective();
     // Just enough: what is left after the output still meets the absolute and the ratio mark.
@@ -606,6 +608,20 @@ describe("ClientMediaTaskService.burn, styled exports", () => {
     setSize(free - floor + 1);
     expect(await codeOf(service.burn(LOCAL, fixture.contentId, body))).toBe("disk_low");
     setSize(free - floor);
+    expect((await service.burn(LOCAL, fixture.contentId, body)).status).toBe(202);
+  });
+
+  it("needs room for an output the size of the source within the data directory cap", async () => {
+    const { h, service } = setup();
+    const { fixture, assetId, body } = styled(h);
+    // Plenty of free space: only the cap of the data directory, which the output lands in, can refuse it.
+    const used = h.disk.usage.usedBytes;
+    const cap = h.settings.effective().maxDataGB * BYTES_PER_GB;
+    const setSize = (sizeBytes: number) =>
+      h.repository.withTransaction((scope) => scope.mediaAssets.update(LOCAL.userId, { ...(scope.mediaAssets.get(LOCAL.userId, assetId) as MediaAsset), sizeBytes }));
+    setSize(cap - used + 1);
+    expect(await codeOf(service.burn(LOCAL, fixture.contentId, body))).toBe("disk_low");
+    setSize(cap - used);
     expect((await service.burn(LOCAL, fixture.contentId, body)).status).toBe(202);
   });
 

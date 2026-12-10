@@ -1,9 +1,11 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PlayerController, PlayerControllerProvider } from "../../../src/web/player/player-controller.tsx";
 import { PlayerView } from "../../../src/web/player/player-view.tsx";
 import type { SubtitleTrackModel } from "../../../src/web/player/subtitle-overlay.tsx";
 import { defaultSubtitleAppearance, defaultSubtitlePlacement } from "../../../src/shared/subtitle-style.ts";
+import { mockApi, renderApp } from "../../fixtures/web/render.tsx";
 
 // The IFrame API is blocked unless a test turns the stand-in on; it records what the embed is asked to do.
 const youtube = vi.hoisted(() => ({ available: false, onReady: undefined as (() => void) | undefined, seekTo: vi.fn(), time: 0 }));
@@ -210,13 +212,11 @@ describe("PlayerView for a platform without an online player", () => {
     expect(screen.getByTestId("below").textContent).toBe("none");
   });
 
-  it("greys out caching outside the desktop client and says where it works", () => {
+  it("greys out caching where this run cannot cache", () => {
     show({ source: XIAOHONGSHU });
     const cache = screen.getByRole("button", { name: "缓存后播放" }) as HTMLButtonElement;
     expect(cache.disabled).toBe(true);
-    const note = screen.getByTestId("player-cache-client-only");
-    expect(note.textContent).toBe("缓存后播放只在 Amber 客户端中可用");
-    expect(cache.getAttribute("aria-describedby")).toBe(note.id);
+    expect(cache.getAttribute("title")).toBe("仅客户端可用");
     expect(screen.getByTestId("player-no-online-reason").textContent).toBe("小红书的视频不能在 Amber 里在线播放");
     expect(screen.getByTestId("player-link-may-expire").textContent).toBe("来源链接里的访问参数会过期，打不开时请在平台里重新分享");
   });
@@ -226,7 +226,6 @@ describe("PlayerView for a platform without an online player", () => {
     show({ source: XIAOHONGSHU, onCache });
     const cache = screen.getByRole("button", { name: "缓存后播放" }) as HTMLButtonElement;
     expect(cache.disabled).toBe(false);
-    expect(screen.queryByTestId("player-cache-client-only")).toBeNull();
     fireEvent.click(cache);
     expect(onCache).toHaveBeenCalledTimes(1);
   });
@@ -304,5 +303,57 @@ describe("PlayerView switching players", () => {
     expect(src.searchParams.has("t")).toBe(false);
     expect(src.searchParams.get("autoplay")).toBe("0");
     expect(screen.queryByTestId("bili-resume")).toBeNull();
+  });
+});
+
+describe("PlayerView for a relayed online stream", () => {
+  const DOUYIN = { kind: "stream", platform: "douyin", originalUrl: "https://www.douyin.com/video/7300000000000000001" } as const;
+  const CONTENT = { id: "01J0000000000000000000DY01" };
+
+  function showStream(props: Omit<Parameters<typeof PlayerView>[0], "source">) {
+    return renderApp(
+      <PlayerControllerProvider controller={new PlayerController()}>
+        <PlayerView source={DOUYIN} streamContent={CONTENT} {...props} />
+      </PlayerControllerProvider>,
+    );
+  }
+
+  it("plays a cached copy first, and the stream once the user picked 「在线」", () => {
+    const onActiveChange = vi.fn();
+    const below = (active: string) => <p data-testid="below">{active}</p>;
+    const first = showStream({ localSrc: "asset://localhost/d.mp4", onActiveChange, renderBelow: below });
+    expect(screen.getByTestId("player-local").querySelector("video")?.getAttribute("src")).toBe("asset://localhost/d.mp4");
+    expect(screen.queryByTestId("player-stream")).toBeNull();
+    expect(screen.getByTestId("below").textContent).toBe("local");
+    first.unmount();
+    showStream({ localSrc: "asset://localhost/d.mp4", preferOnline: true, onActiveChange, renderBelow: below });
+    expect(screen.getByTestId("player-stream-idle")).toBeTruthy();
+    // Not connected: nothing plays yet, and the strip under it is the one of a player without a seek bar.
+    expect(screen.getByTestId("below").textContent).toBe("none");
+    expect(onActiveChange.mock.calls.at(-1)?.[0]).toBe("none");
+  });
+
+  it("falls back to the cached copy when the stream fails, until 「在线」 is tried again", async () => {
+    mockApi({
+      "POST /api/contents/01J0000000000000000000DY01/stream-session": {
+        status: 400,
+        body: { error: { class: "invalid_request", code: "invalid_request.online_stream_unavailable", retryDisposition: "never", userMessage: "" } },
+      },
+    });
+    const retry: { set?: (attempt: number) => void } = {};
+    function Harness() {
+      const [onlineAttempt, setOnlineAttempt] = useState(0);
+      retry.set = setOnlineAttempt;
+      return (
+        <PlayerControllerProvider controller={new PlayerController()}>
+          <PlayerView source={DOUYIN} streamContent={CONTENT} localSrc="asset://localhost/d.mp4" preferOnline onlineAttempt={onlineAttempt} />
+        </PlayerControllerProvider>
+      );
+    }
+    renderApp(<Harness />);
+    fireEvent.click(screen.getByTestId("player-stream-idle"));
+    expect(await screen.findByTestId("player-local")).toBeTruthy();
+    act(() => retry.set?.(1));
+    expect(screen.getByTestId("player-stream-idle")).toBeTruthy();
   });
 });

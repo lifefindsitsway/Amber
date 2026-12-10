@@ -65,6 +65,7 @@ import {
   ok,
   only,
   openStack,
+  ownAccount,
   packOf,
   pick,
   previewPack,
@@ -1620,7 +1621,7 @@ describe("content pack: files and failures", () => {
 
   it("a crash after files are placed and before the commit is finished or rolled back at start-up, idempotently", async () => {
     const origin = await openStack();
-    const user = await addUser(origin, "crash");
+    const user = await ownAccount(origin);
     const dir = tempDataDir("amber-crash-pack-");
     const { build, media } = sampleBuild(dir, { count: 2, mediaBytes: 300_000 });
     const pack = await packOf(build, dir);
@@ -1733,7 +1734,7 @@ describe("content pack: files and failures", () => {
     const cache = addCache(a, platform, name, cacheBytes);
     const pack = await exportPack(a, selection([pick(platform, [], { media: [cache.id] })]));
     const origin = await openStack();
-    const user = await addUser(origin, "crash");
+    const user = await ownAccount(origin);
     const job = await previewPack(user, pack);
 
     // The import runs to its end; the data directory is copied as a kill would leave it right
@@ -1788,7 +1789,7 @@ describe("content pack: files and failures", () => {
     expect(await active(b)).toEqual({});
   }, TIMEOUT);
 
-  it("tampered hashes, path traversal, links, duplicate entries, oversized documents, a newer format, an interrupted upload, cancel, low disk and quota are each refused cleanly", async () => {
+  it("tampered hashes, path traversal, links, duplicate entries, oversized documents, a newer format, an interrupted upload, cancel and low disk are each refused cleanly", async () => {
     const dir = tempDataDir("amber-bad-packs-");
     const b = await importer();
     const sample = () => sampleBuild(join(dir), { count: 1 });
@@ -1886,7 +1887,6 @@ describe("content pack: files and failures", () => {
 
     const admin = (request: Parameters<ComposedStack["send"]>[0]) => x.send(request, x.adminCookie);
     const settings = (maxDataGB: number) => admin({ method: "PATCH", url: "/api/instance-settings", payload: { maxDataGB } });
-    const limit = (storageLimitGB: number | null) => admin({ method: "PATCH", url: `/api/admin/users/${user.id}`, payload: { storageLimitGB } });
     const tiny = 1 / 1024 / 1024;
     const previous = (await admin({ method: "GET", url: "/api/instance-settings" })).json() as { maxDataGB: number };
 
@@ -1904,20 +1904,9 @@ describe("content pack: files and failures", () => {
     expect((await settings(previous.maxDataGB)).statusCode).toBe(200);
     await discard(user, lowJob.jobId);
 
-    // The storage limit: an upload past it stops; originals past it are refused at the commit.
-    expect((await limit(tiny)).statusCode).toBe(200);
-    const overUpload = await upload(user, pack);
-    expect(overUpload.statusCode).toBe(507);
-    expect((overUpload.json() as { error: { class: string } }).error.class).toBe("storage_quota_exceeded");
-    expect(filesUnder(join(x.dataDir, "tmp", "content-packs", "imports"))).toEqual([]);
-    expect(await active(user)).toEqual({});
-    expect((await limit(null)).statusCode).toBe(200);
-    const quotaJob = await previewPack(user, pack);
-    expect((await limit(tiny)).statusCode).toBe(200);
-    expect((await refused(user, { method: "POST", url: `/api/content-packs/imports/${quotaJob.jobId}/commit`, payload: decisionsOf(quotaJob) }, 507)).class).toBe("storage_quota_exceeded");
-    expect((await importJob(user, quotaJob.jobId)).status).toBe("awaiting_decisions");
-    expect((await limit(null)).statusCode).toBe(200);
-    const finished = await commitPack(user, quotaJob);
+    // With room again the same pack imports.
+    const job = await previewPack(user, pack);
+    const finished = await commitPack(user, job);
     expect(only(finished.result?.contents).status).toBe("imported");
   }, 120_000);
 

@@ -36,11 +36,15 @@ const FORBIDDEN_IPV4 = [
  */
 const FORBIDDEN_IPV6 = ["::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8", "2001:db8::/32", "fd00:ec2::254/128"];
 
+/** IPv6 ranges that embed or translate IPv4 or are not globally routed: refused whole, never decoded. */
+const FORBIDDEN_IPV6_WHOLE = ["2002::/16", "2001::/23", "::/96", "64:ff9b:1::/48", "100::/64", "fec0::/10"];
+
 describe("FORBIDDEN_ADDRESS_RANGES", () => {
   it("lists every forbidden range except the two judged by their embedded IPv4", () => {
     expect(FORBIDDEN_IPV4).toHaveLength(14);
     expect(FORBIDDEN_IPV6).toHaveLength(7);
-    expect([...FORBIDDEN_ADDRESS_RANGES].sort()).toEqual([...FORBIDDEN_IPV4.map(expand), ...FORBIDDEN_IPV6].sort());
+    expect(FORBIDDEN_IPV6_WHOLE).toHaveLength(6);
+    expect([...FORBIDDEN_ADDRESS_RANGES].sort()).toEqual([...FORBIDDEN_IPV4.map(expand), ...FORBIDDEN_IPV6, ...FORBIDDEN_IPV6_WHOLE].sort());
   });
 });
 
@@ -63,6 +67,32 @@ describe("isForbiddenAddress", () => {
 
   it("admits public addresses, including IPv4-mapped and NAT64 forms of public IPv4", () => {
     for (const address of ["93.184.215.14", "8.8.8.8", "172.32.0.1", "100.128.0.1", "2606:4700::1111", "::ffff:8.8.8.8", "64:ff9b::808:808"]) {
+      expect(isForbiddenAddress(address), address).toBe(false);
+    }
+  });
+
+  it("refuses 6to4, Teredo, IPv4-compatible, local-use NAT64, discard-only and site-local addresses whatever IPv4 they carry", () => {
+    for (const address of [
+      // 6to4 with a public and a private embedded IPv4.
+      "2002:808:808::1", "2002:c0a8:101::1",
+      // Teredo (2001:0::/32), and the rest of the IETF protocol block.
+      "2001:0:4136:e378:8000:63bf:3fff:fdd2", "2001::1", "2001:2::1", "2001:1ff:ffff::1",
+      // IPv4-compatible, with a public and a private IPv4 in the low 32 bits.
+      "::8.8.8.8", "::808:808", "::192.168.1.1", "::2",
+      "64:ff9b:1::808:808", "64:ff9b:1:ffff::1",
+      "100::", "100::ffff:ffff:ffff:ffff",
+      "fec0::1", "feff:ffff::1",
+    ]) {
+      expect(isForbiddenAddress(address), address).toBe(true);
+    }
+  });
+
+  it("leaves ordinary global IPv6 alone, including the allocations right next to the refused ranges", () => {
+    for (const address of [
+      "2606:4700::1111", "2001:4860:4860::8888", "2001:200::1", "2003::1", "2400:cb00::1", "2a00:1450:4001:80b::200e",
+      // Still judged by the embedded IPv4, so a public one passes.
+      "::ffff:8.8.8.8", "64:ff9b::808:808",
+    ]) {
       expect(isForbiddenAddress(address), address).toBe(false);
     }
   });

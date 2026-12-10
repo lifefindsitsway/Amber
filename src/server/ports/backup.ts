@@ -4,8 +4,11 @@ import type { BackupHeader, LibraryCategory } from "../../shared/backup.ts";
 export interface BackupMediaRow {
   assetId: string;
   contentId: string;
-  kind: "external_local" | "platform_cache";
-  /** `external_local`: the absolute path; `platform_cache`: `media/<file name>` in the cache directory. */
+  kind: "external_local" | "managed_upload" | "platform_cache";
+  /**
+   * `external_local`: the absolute path; `managed_upload`: a ref in the data directory;
+   * `platform_cache`: `media/<file name>` in the cache directory.
+   */
   storageRef: string;
   displayName?: string;
   sizeBytes: number;
@@ -40,13 +43,16 @@ export interface BackupStore {
    * remaining Secret are deleted; sessions, login credentials, idempotency records, pending
    * file deletes and the network allowlist are emptied; the instance's cache root, cache
    * move and credential-reset time and the cookie-browser preference are cleared; Task-scoped
-   * assets are deleted; caches outside `scope` become `evicted`, and originals outside
-   * `scope` and every upload become `missing`. It then checks `foreign_key_check`,
+   * assets are deleted; caches outside `scope` become `evicted`, and originals of either kind
+   * outside `scope` become `missing`. It then checks `foreign_key_check`,
    * `integrity_check` and that no secret is left; any failed check throws `backup_invalid`.
    * The snapshot is closed afterwards.
    */
   stripSnapshot(path: string, scope: SnapshotScope): SnapshotSummary;
-  /** The `available` originals (`external_local`) and caches (`platform_cache`) of the live database. */
+  /**
+   * The `available` originals and caches (`platform_cache`) of the live database. Originals are
+   * the run mode's own kind: `external_local` in the desktop client, `managed_upload` on a server.
+   */
   listBackupMedia(): { originals: BackupMediaRow[]; caches: BackupMediaRow[] };
   /** The live database file's size in bytes, for the estimate. */
   databaseBytes(): number;

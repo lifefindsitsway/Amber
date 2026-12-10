@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createLogger, REDACTED, redactFields, redactText, type StructuredLogSink } from "../../../../src/server/adapters/logger/index.ts";
+import { createLogger, loggedUrl, REDACTED, redactFields, redactText, type StructuredLogSink } from "../../../../src/server/adapters/logger/index.ts";
 
 const KEY = "placeholder-key-0000";
 
@@ -46,5 +46,14 @@ describe("createLogger", () => {
       ["m", { authorization: REDACTED }],
     ]);
     expect(JSON.stringify(seen)).not.toContain(KEY);
+  });
+});
+
+describe("loggedUrl", () => {
+  it("leaves out the whole query of the relayed stream route, and redacts other URLs as before", () => {
+    expect(loggedUrl("/api/contents/c1/stream?play=p1&ticket=TESTONLY_ticket")).toBe("/api/contents/c1/stream");
+    expect(loggedUrl("/api/contents/c1/stream")).toBe("/api/contents/c1/stream");
+    expect(loggedUrl(`/api/contents/c1/streamer?token=${KEY}&page=2`)).toBe(`/api/contents/c1/streamer?token=${REDACTED}&page=2`);
+    expect(loggedUrl("/api/contents/c1/stream-session?play=p1")).toBe("/api/contents/c1/stream-session?play=p1");
   });
 });

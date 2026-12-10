@@ -36,7 +36,7 @@ import { useBackupBusy, useUpdateController, useUpdater } from "../../desktop/up
 import { useDesktop } from "../../desktop/use-desktop.ts";
 import { formatDateTime } from "../../format.ts";
 import { resetSubtitlePrefsMemory } from "../../player/subtitle-prefs.ts";
-import { Button } from "../../ui/button.tsx";
+import { Button, buttonClass } from "../../ui/button.tsx";
 import { Checkbox } from "../../ui/checkbox.tsx";
 import { Loading } from "../../ui/feedback.tsx";
 import { Modal } from "../../ui/modal.tsx";
@@ -45,21 +45,20 @@ import { SettingsBlock } from "./settings-ui.tsx";
 import { ImportPackButton, PackActiveNotice } from "../content-pack/pack-entry.tsx";
 
 /**
- * `/settings/backup`: in the desktop client, export a backup of this device or restore one
- * onto a fresh installation (export, restore and an update install exclude each other; the
- * update controller carries the shared busy flag). Content packs exist in both run modes,
- * so server mode shows only their part.
+ * `/settings/backup`: export a backup of the whole library, restore one onto a fresh library,
+ * and content packs, in the same three cards in both run modes. The desktop client saves the
+ * backup where the user picks and restores it through the shell (export, restore and an update
+ * install exclude each other; the update controller carries the shared busy flag). A server
+ * hands the backup to the browser as a download, and restoring it replaces the whole library,
+ * which only the operator can do on the server with the service stopped, so its restore card
+ * lists those steps instead.
  */
 export function BackupSection() {
   const desktop = useDesktop();
   return (
     <div>
-      {desktop ? (
-        <>
-          <ExportCard />
-          <RestoreCard />
-        </>
-      ) : null}
+      <ExportCard desktop={desktop} />
+      {desktop ? <RestoreCard /> : <ServerRestoreCard />}
       <ContentPackCard />
     </div>
   );
@@ -88,8 +87,26 @@ function suggestedFileName(now: Date): string {
   return `Amber-${stamp}.${BACKUP_FILE_EXTENSION}`;
 }
 
-function ExportCard() {
+/** The copy a server shows where the desktop client speaks of local files, by the desktop key. */
+const SERVER_EXPORT_COPY = {
+  "backup.export.intro": "backup.export.introServer",
+  "backup.export.includeOriginals": "backup.export.includeOriginalsServer",
+  "backup.export.estimateOriginals": "backup.export.estimateOriginalsServer",
+  "backup.export.unreadableTitle": "backup.export.unreadableTitleServer",
+  "backup.export.excludeUnreadable": "backup.export.excludeUnreadableServer",
+  "backup.export.unreadableBlocking": "backup.export.unreadableBlockingServer",
+  "backup.export.succeeded": "backup.export.succeededServer",
+  "backup.export.failedAsset": "backup.export.failedAssetServer",
+} as const;
+type ExportCopyKey = keyof typeof SERVER_EXPORT_COPY;
+
+function exportCopy(desktop: boolean): <K extends ExportCopyKey>(key: K) => K | (typeof SERVER_EXPORT_COPY)[K] {
+  return (key) => (desktop ? key : SERVER_EXPORT_COPY[key]);
+}
+
+function ExportCard({ desktop }: { desktop: boolean }) {
   const { t } = useTranslation();
+  const copy = exportCopy(desktop);
   const client = useApi();
   const controller = useUpdateController();
   const updateBusy = useUpdateBusy();
@@ -131,10 +148,11 @@ function ExportCard() {
   const blockedByUnreadable = unreadable.length > 0 && !excludeUnreadable;
   const start = useMutation({
     mutationFn: async () => {
-      const picked = await pickBackupDestination(suggestedFileName(new Date()));
+      // A server writes the archive itself and offers it as a download once it is complete.
+      const picked = desktop ? await pickBackupDestination(suggestedFileName(new Date())) : undefined;
       if (picked === null) return;
       const answer = await startBackupExport(client, {
-        grant: picked.grant,
+        ...(picked === undefined ? {} : { grant: picked.grant }),
         includeOriginals,
         includeCache,
         excludeOriginals: excludeUnreadable ? unreadable.map((item) => item.assetId) : [],
@@ -150,10 +168,10 @@ function ExportCard() {
   const disabled = updateBusy || restoring || running || start.isPending || estimate.data === undefined || blockedByUnreadable;
   const total = estimate.data === undefined ? 0 : estimate.data.database.bytes + (includeOriginals ? estimate.data.originals.bytes : 0) + (includeCache ? estimate.data.cache.bytes : 0);
   return (
-    <SettingsBlock title={t("backup.export.title")} intro={t("backup.export.intro")}>
+    <SettingsBlock title={t("backup.export.title")} intro={t(copy("backup.export.intro"))}>
       <div className="mb-3 flex flex-col items-start gap-2">
         <Checkbox checked={includeOriginals} disabled={running} onChange={(event) => setIncludeOriginals(event.target.checked)} data-testid="backup-include-originals">
-          {t("backup.export.includeOriginals")}
+          {t(copy("backup.export.includeOriginals"))}
         </Checkbox>
         <Checkbox checked={includeCache} disabled={running} onChange={(event) => setIncludeCache(event.target.checked)} data-testid="backup-include-cache">
           {t("backup.export.includeCache")}
@@ -170,7 +188,7 @@ function ExportCard() {
         ) : (
           <ul className="text-muted">
             <li>{t("backup.export.estimateDatabase", { size: formatBytes(estimate.data.database.bytes) })}</li>
-            {includeOriginals ? <li>{t("backup.export.estimateOriginals", { count: estimate.data.originals.count, size: formatBytes(estimate.data.originals.bytes) })}</li> : null}
+            {includeOriginals ? <li>{t(copy("backup.export.estimateOriginals"), { count: estimate.data.originals.count, size: formatBytes(estimate.data.originals.bytes) })}</li> : null}
             {includeCache ? <li>{t("backup.export.estimateCache", { count: estimate.data.cache.count, size: formatBytes(estimate.data.cache.bytes) })}</li> : null}
             <li className="text-text">{t("backup.export.estimateTotal", { size: formatBytes(total) })}</li>
           </ul>
@@ -178,7 +196,7 @@ function ExportCard() {
       </div>
       {unreadable.length === 0 ? null : (
         // Export cannot go on until these are dealt with, so a boxed caution rather than a quiet note.
-        <Callout tone="warn" className="mb-3" title={t("backup.export.unreadableTitle", { count: unreadable.length })} testId="backup-unreadable">
+        <Callout tone="warn" className="mb-3" title={t(copy("backup.export.unreadableTitle"), { count: unreadable.length })} testId="backup-unreadable">
           <ul className="mb-2 list-disc pl-5 text-muted">
             {unreadable.map((item) => (
               <li key={item.assetId}>
@@ -192,11 +210,11 @@ function ExportCard() {
             aria-describedby={blockedByUnreadable ? "backup-unreadable-blocking" : undefined}
             data-testid="backup-exclude-unreadable"
           >
-            {t("backup.export.excludeUnreadable")}
+            {t(copy("backup.export.excludeUnreadable"))}
           </Checkbox>
           {blockedByUnreadable ? (
             <FieldError id="backup-unreadable-blocking" className="mt-1.5">
-              {t("backup.export.unreadableBlocking")}
+              {t(copy("backup.export.unreadableBlocking"))}
             </FieldError>
           ) : null}
         </Callout>
@@ -225,7 +243,7 @@ function ExportCard() {
         </div>
       )}
       {job.data === undefined ? null : (
-        <ExportJobView job={job.data} dropped={accepted} onCancel={() => cancel.mutate(job.data.jobId)} cancelling={cancel.isPending} />
+        <ExportJobView job={job.data} desktop={desktop} dropped={accepted} onCancel={() => cancel.mutate(job.data.jobId)} cancelling={cancel.isPending} />
       )}
     </SettingsBlock>
   );
@@ -248,15 +266,17 @@ function DroppedList(props: { dropped: readonly DroppedPreference[] }) {
   );
 }
 
-function ExportJobView(props: { job: BackupExportJobDto; dropped: readonly DroppedPreference[]; onCancel: () => void; cancelling: boolean }) {
+function ExportJobView(props: { job: BackupExportJobDto; desktop: boolean; dropped: readonly DroppedPreference[]; onCancel: () => void; cancelling: boolean }) {
   const { t } = useTranslation();
   const { job } = props;
+  const copy = exportCopy(props.desktop);
+  const phase = !props.desktop && job.phase === "originals" ? t("backup.export.phaseOriginalsServer") : t(`backup.export.phase.${job.phase}`);
   return (
     <div className="mt-3 rounded-md border border-line p-3 text-sm" data-testid="backup-export-job" data-status={job.status}>
       {job.status === "running" ? (
         <>
           <p className="mb-1">
-            {t("backup.export.running")} · {t(`backup.export.phase.${job.phase}`)}
+            {t("backup.export.running")} · {phase}
           </p>
           <progress className="h-1.5 w-full" max={Math.max(1, job.bytesTotal)} value={Math.min(job.bytesDone, job.bytesTotal)} />
           <p className="mt-1 text-xs text-muted">
@@ -269,7 +289,8 @@ function ExportJobView(props: { job: BackupExportJobDto; dropped: readonly Dropp
       ) : null}
       {job.status === "succeeded" && job.result !== undefined ? (
         <>
-          <p>{t("backup.export.succeeded", { size: formatBytes(job.result.sizeBytes), originals: job.result.originals, cache: job.result.cache })}</p>
+          <p>{t(copy("backup.export.succeeded"), { size: formatBytes(job.result.sizeBytes), originals: job.result.originals, cache: job.result.cache })}</p>
+          {props.desktop ? null : <ServerDownload result={job.result} />}
           <DroppedList dropped={job.result.preferencesDropped} />
         </>
       ) : null}
@@ -278,10 +299,33 @@ function ExportJobView(props: { job: BackupExportJobDto; dropped: readonly Dropp
         <>
           <p className="mb-2">{t("backup.export.failed")}</p>
           {job.error === undefined ? null : <ErrorView error={job.error} />}
-          {job.failedAsset === undefined ? null : <p className="mt-2 text-note">{t("backup.export.failedAsset", { name: job.failedAsset.displayName })}</p>}
+          {job.failedAsset === undefined ? null : <p className="mt-2 text-note">{t(copy("backup.export.failedAsset"), { name: job.failedAsset.displayName })}</p>}
         </>
       ) : null}
       {job.status === "running" ? <DroppedList dropped={props.dropped} /> : null}
+    </div>
+  );
+}
+
+/**
+ * A server's finished backup: a plain link the browser saves to disk itself, chunk by chunk,
+ * outside the page, until one whole download or the expiry removes the file on the server.
+ */
+function ServerDownload(props: { result: NonNullable<BackupExportJobDto["result"]> }) {
+  const { t, i18n } = useTranslation();
+  const client = useApi();
+  const { result } = props;
+  const expired = result.expiresAt !== undefined && result.expiresAt <= Date.now();
+  if (result.downloadPath === undefined || result.fileName === undefined || expired) {
+    return <p className={`mt-2 ${NOTE_TEXT_CLASS}`} data-testid="backup-download-gone">{t("backup.export.downloadGone")}</p>;
+  }
+  return (
+    <div className="mt-3 flex flex-col items-start gap-1.5">
+      <a href={client.url(result.downloadPath)} download={result.fileName} className={`${buttonClass("primary")} max-w-full`} data-testid="backup-download">
+        <Download size={14} aria-hidden="true" className="shrink-0" />
+        <span className="truncate">{t("backup.export.download", { name: result.fileName })}</span>
+      </a>
+      {result.expiresAt === undefined ? null : <p className={NOTE_TEXT_CLASS}>{t("backup.export.downloadHint", { time: formatDateTime(result.expiresAt, i18n.language) })}</p>}
     </div>
   );
 }
@@ -395,7 +439,10 @@ function RestoreCard() {
     }
   };
 
-  const header = stage.step === "inspected" && stage.report.ok ? stage.report.header : undefined;
+  const inspectedHeader = stage.step === "inspected" && stage.report.ok ? stage.report.header : undefined;
+  // A server's backup restores only to a server; the restore command would refuse it as well.
+  const otherMode = inspectedHeader !== undefined && inspectedHeader.mode !== "local";
+  const header = otherMode ? undefined : inspectedHeader;
   const needsOriginalsDir = header !== undefined && header.originals.length > 0;
   const ready = header !== undefined && (!needsOriginalsDir || (stage.step === "inspected" && stage.originals !== undefined));
   const fresh = readiness.data?.fresh === true;
@@ -449,6 +496,11 @@ function RestoreCard() {
         <div className="mt-3">
           <ErrorView error={stage.report.error} />
         </div>
+      ) : null}
+      {otherMode ? (
+        <Callout tone="error" announce="alert" className="mt-3" testId="restore-other-mode">
+          {t("backup.restore.otherMode")}
+        </Callout>
       ) : null}
       {header === undefined ? null : (
         <div className="mt-3 rounded-md border border-line p-3 text-sm" data-testid="restore-summary">
@@ -523,6 +575,45 @@ function RestoreCard() {
           {t("backup.restore.shellRefused", { reason: stage.reason })}
         </Callout>
       ) : null}
+    </SettingsBlock>
+  );
+}
+
+/** Shell commands shown for the operator to copy; never run from the page. */
+function CommandLine(props: { children: string; testId: string }) {
+  return (
+    <pre className="mt-1 overflow-x-auto rounded bg-sunken px-2 py-1.5 font-mono text-xs whitespace-pre-wrap break-all" data-testid={props.testId}>
+      {props.children}
+    </pre>
+  );
+}
+
+/**
+ * Server mode: restoring replaces the whole library, so it is the offline command run on the
+ * server with the service stopped, never an upload from the page. The card lists the steps
+ * with the commands as they are typed.
+ */
+function ServerRestoreCard() {
+  const { t } = useTranslation();
+  return (
+    <SettingsBlock title={t("backup.restore.title")} intro={t("backup.restore.introServer")}>
+      <ol className="list-decimal space-y-2 pl-5 text-sm" data-testid="restore-server-steps">
+        <li>{t("backup.restore.serverSteps.prepare")}</li>
+        <li>{t("backup.restore.serverSteps.stop")}</li>
+        <li>
+          {t("backup.restore.serverSteps.apply")}
+          <CommandLine testId="restore-server-apply">{t("backup.restore.serverSteps.applyCommand")}</CommandLine>
+        </li>
+        <li>
+          {t("backup.restore.serverSteps.resetPassword")}
+          <CommandLine testId="restore-server-reset-password">{t("backup.restore.serverSteps.resetPasswordCommand")}</CommandLine>
+        </li>
+        <li>
+          {t("backup.restore.serverSteps.start")}
+          <CommandLine testId="restore-server-start">{t("backup.restore.serverSteps.startSetting")}</CommandLine>
+        </li>
+      </ol>
+      <p className={`mt-3 ${NOTE_TEXT_CLASS}`}>{t("backup.restore.serverAfter")}</p>
     </SettingsBlock>
   );
 }

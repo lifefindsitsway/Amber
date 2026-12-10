@@ -22,11 +22,23 @@ describe("CSP", () => {
     expect(LOCAL_CSP).toEqual(mergeCsp(CSP_BASE, CSP_LOCAL_EXTRA));
   });
 
+  it("the desktop policy lets the player load the relayed stream from the sidecar on loopback", () => {
+    expect(LOCAL_CSP["media-src"]).toContain("http://127.0.0.1:*");
+  });
+
   it("the server policy adds same-origin media and blobs, and nothing of the desktop", () => {
     expect(SERVER_CSP).toContain("default-src 'self'");
     expect(SERVER_CSP).toContain("media-src 'self' blob:");
     expect(SERVER_CSP).toContain("connect-src 'self';");
     expect(SERVER_CSP).not.toMatch(/ipc:|asset:|127\.0\.0\.1/u);
+  });
+
+  it("the server policy forbids being framed and limits <base> and form targets, while still framing the platform players", () => {
+    const directives = new Map(SERVER_CSP.split("; ").map((entry) => [entry.split(" ")[0], entry.split(" ").slice(1)]));
+    expect(directives.get("frame-ancestors")).toEqual(["'none'"]);
+    expect(directives.get("base-uri")).toEqual(["'none'"]);
+    expect(directives.get("form-action")).toEqual(["'self'"]);
+    expect(directives.get("frame-src")).toEqual(["https://www.youtube.com", "https://player.bilibili.com"]);
   });
 
   it("merges per directive without duplicates and serializes in order", () => {

@@ -13,7 +13,7 @@ import {
   originalArchivePath,
 } from "../../shared/backup.ts";
 import { cacheFileNameOf } from "../../shared/cache-file-name.ts";
-import { BACKUP_HEADER_MAX_BYTES } from "../../shared/defaults.ts";
+import { BACKUP_EXPORT_TTL_MS, BACKUP_HEADER_MAX_BYTES } from "../../shared/defaults.ts";
 import type {
   BackupEstimateDto,
   BackupEstimateRequest,
@@ -24,14 +24,18 @@ import type {
   UnreadableOriginalReason,
 } from "../../shared/dto/backup.ts";
 import { backupExportRequestSchema } from "../../shared/dto/backup.ts";
-import { amberError, appError } from "../domain/errors.ts";
+import { AmberError, amberError, appError } from "../domain/errors.ts";
+import type { InstanceSettings } from "../domain/runtime-support.ts";
 import type { BackupArchiveFile, BackupArchiveWriter, BackupMediaRow, BackupStore } from "../ports/backup.ts";
 import type { FileGrantVerifier } from "../ports/file-grant.ts";
+import type { FileStore, OpenedFile } from "../ports/file-store.ts";
 import type { Logger } from "../ports/logger.ts";
 import type { Repository } from "../ports/repository.ts";
 import type { CacheGate, Release } from "../pipeline/cache-gate.ts";
+import { diskLowAfterWriting } from "../pipeline/disk-watermark.ts";
 import { gateConflict } from "../pipeline/gate-conflict.ts";
 import { toAppError } from "../pipeline/retry.ts";
+import { localStamp } from "./content-pack-jobs.ts";
 
 /**
  * FAT and DrvFs keep modification times to whole seconds (FAT to two), so a partial archive
@@ -43,18 +47,49 @@ const RECORD_TIME_SLACK_MS = 2000;
 const jobRecordSchema = z.object({ jobId: z.string().min(1), target: z.string().min(1), startedAt: z.number().int() });
 type JobRecord = z.infer<typeof jobRecordSchema>;
 
+/** Where a server keeps finished archives until they are downloaded, as a data directory ref. */
+export const SERVER_BACKUP_EXPORT_REF = "tmp/export";
+
+/**
+ * Server mode: the archive is written into the data directory's temporary area for one
+ * download instead of to a file the user picked, and the originals are uploads inside the data
+ * directory.
+ */
+export interface ServerBackupOptions {
+  /** The data directory: uploads, the waiting archive and the free space they leave. */
+  files: Pick<FileStore, "pathOf" | "open" | "remove" | "diskUsage">;
+  settings: { effective(): InstanceSettings };
+}
+
+/** A finished archive offered for download. */
+export interface BackupDownload extends OpenedFile {
+  mimeType: string;
+  fileName: string;
+  /**
+   * Called once a response delivered the whole archive in one piece, which removes it.
+   * Anything less (a range, a broken connection) keeps it for another try until it expires.
+   */
+  onWholeFileSent(): void;
+}
+
 export interface BackupExportServiceOptions {
   repository: Repository;
   store: BackupStore;
   writer: BackupArchiveWriter;
-  grants: FileGrantVerifier;
+  /** Desktop client: verifies the shell's `backup_output` grant. Absent on a server. */
+  grants?: FileGrantVerifier;
+  /** Present exactly in server mode. */
+  server?: ServerBackupOptions;
   gate: Pick<CacheGate, "tryExclusive" | "exclusiveReason">;
   /** The video cache: where a `platform_cache` file is, and whether its directory is reachable. */
   cache: { pathOf(ref: string): string; isAvailableSync(): boolean };
   chat: { hasAnyInflight(): boolean };
   /** False until the start-up sweep and recovery have finished. */
   backgroundReady: () => boolean;
-  /** `<data dir>/tmp/export`: job records and the per-job staging directories. */
+  /**
+   * `<data dir>/tmp/export`: job records and the per-job staging directories; on a server also
+   * the finished archives (`SERVER_BACKUP_EXPORT_REF`).
+   */
   exportDir: string;
   version: string;
   logger: Logger;
@@ -68,7 +103,12 @@ interface Job {
   dto: BackupExportJobDto;
   controller: AbortController;
   done: Promise<void>;
+  /** Server mode: the data directory ref of the finished archive while it can be downloaded. */
+  file?: string | undefined;
+  expiry?: NodeJS.Timeout | undefined;
 }
+
+const BACKUP_MIME = "application/octet-stream";
 
 function freeBytesOf(path: string): number {
   const stats = statfsSync(path);
@@ -112,11 +152,13 @@ function sameVolume(a: string, b: string): boolean {
 }
 
 /**
- * The client backup export. Admission runs in one synchronous turn, so no
+ * The backup export. Admission runs in one synchronous turn, so no
  * request can slip between its checks and the database snapshot; the exclusive cache lease
  * it takes is held until the job ends, which keeps every cache file the snapshot names in
  * place. The live database is only read: the snapshot is stripped as a copy. Jobs live in
- * memory; a restart forgets them and removes what they left behind.
+ * memory; a restart forgets them and removes what they left behind. The desktop client writes
+ * to the file the user picked; a server writes into its temporary area and keeps the archive
+ * for one download, at most `BACKUP_EXPORT_TTL_MS`.
  */
 export class BackupExportService {
   private readonly options: BackupExportServiceOptions;
@@ -149,7 +191,7 @@ export class BackupExportService {
         count: included.length,
         bytes: included.reduce((sum, row) => sum + row.sizeBytes, 0),
         unreadable: included.flatMap((row) => {
-          const reason = unreadableReason(row.storageRef);
+          const reason = unreadableReason(this.originalPath(row));
           return reason === undefined ? [] : [{ assetId: row.assetId, displayName: displayNameOf(row), reason }];
         }),
       },
@@ -182,7 +224,73 @@ export class BackupExportService {
    */
   start(input: BackupExportRequest): BackupExportAcceptedDto {
     const body = backupExportRequestSchema.parse(input);
-    const target = this.checkTarget(body.grant);
+    if (this.options.server !== undefined) {
+      throw amberError("invalid_request", "a server exports for download", { params: { detail: "grant" } });
+    }
+    return this.admitInOneTurn(body, this.checkTarget(body.grant));
+  }
+
+  /**
+   * `POST /backup/exports` on a server: the archive goes to `tmp/export/<jobId>.amberbackup`
+   * in the data directory, where it waits for its download. Before the admission of `start`,
+   * and in its place the destination check, the data directory must stay above its low-water
+   * mark with the archive and the snapshot written into it (`disk_low`); the admission then
+   * checks the free space of that volume once more in its own turn. Starting an export
+   * removes the archive an earlier one left waiting.
+   */
+  async startForDownload(input: BackupExportRequest): Promise<BackupExportAcceptedDto> {
+    const body = backupExportRequestSchema.parse(input);
+    const server = this.options.server;
+    if (server === undefined) {
+      throw amberError("not_found", "local mode exports to the file the user picked");
+    }
+    if (body.grant !== undefined) {
+      throw amberError("invalid_request", "a server picks no destination file", { params: { detail: "grant" } });
+    }
+    const planned = this.plannedBytes(body);
+    const low = await diskLowAfterWriting(server.files, server.settings.effective(), planned);
+    if (low !== undefined) {
+      throw new AmberError(low, "the backup would take the data directory below its low-water mark");
+    }
+    const jobId = this.newId();
+    const accepted = this.admitInOneTurn(body, server.files.pathOf(this.archiveRef(jobId)), jobId);
+    for (const job of this.jobs.values()) {
+      if (job.dto.jobId !== accepted.jobId) this.dropFile(job);
+    }
+    return accepted;
+  }
+
+  /**
+   * Server mode: the finished archive for download, opened so that a removal meanwhile cannot
+   * cut the response short.
+   */
+  async download(jobId: string): Promise<BackupDownload> {
+    const job = this.jobs.get(jobId);
+    const server = this.options.server;
+    if (job !== undefined) this.expireIfDue(job);
+    const ref = job?.file;
+    const fileName = job?.dto.result?.fileName;
+    if (server === undefined || job === undefined || job.dto.status !== "succeeded" || ref === undefined || fileName === undefined) {
+      throw amberError("not_found", "no backup waits for download");
+    }
+    const opened = await server.files.open(ref);
+    if (opened === null) {
+      throw amberError("not_found", "the backup file is gone");
+    }
+    return {
+      mimeType: BACKUP_MIME,
+      fileName,
+      sizeBytes: opened.sizeBytes,
+      read: (range) => opened.read(range),
+      close: () => opened.close(),
+      onWholeFileSent: () => {
+        if (job.file === ref) this.dropFile(job);
+      },
+    };
+  }
+
+  /** Steps 1–8 of `start` after the destination is known; one synchronous turn. */
+  private admitInOneTurn(body: z.output<typeof backupExportRequestSchema>, target: string, jobId?: string): BackupExportAcceptedDto {
     if (!this.options.backgroundReady()) {
       throw amberError("conflict", "start-up sweep still running", { code: "conflict.starting_up" });
     }
@@ -197,7 +305,7 @@ export class BackupExportService {
       throw amberError("conflict", "tasks hold the cache", { code: "conflict.tasks_still_running" });
     }
     try {
-      return this.admit(body, target, release);
+      return this.admit(body, target, release, jobId);
     } catch (error) {
       release();
       throw error;
@@ -209,6 +317,7 @@ export class BackupExportService {
     if (job === undefined) {
       throw amberError("not_found", "no such export job");
     }
+    this.expireIfDue(job);
     return structuredClone(job.dto);
   }
 
@@ -227,6 +336,9 @@ export class BackupExportService {
 
   /** Cancels a running job before the database closes under it. */
   async close(): Promise<void> {
+    for (const job of this.jobs.values()) {
+      if (job.expiry !== undefined) clearTimeout(job.expiry);
+    }
     const running = this.running;
     if (running !== undefined) {
       running.controller.abort();
@@ -241,6 +353,12 @@ export class BackupExportService {
    */
   sweepLeftovers(): void {
     const dir = this.options.exportDir;
+    if (this.options.server !== undefined) {
+      // Everything here is the server's own: snapshots, records and archives nobody can
+      // download any more, since jobs do not outlive the process.
+      rmSync(dir, { recursive: true, force: true });
+      return;
+    }
     let entries: string[];
     try {
       entries = readdirSync(dir);
@@ -284,7 +402,7 @@ export class BackupExportService {
 
   /** The destination the shell's save dialog signed as a `backup_output` file grant, checked before anything is taken. */
   private checkTarget(grant: BackupExportRequest["grant"]): string {
-    if (grant === undefined || !this.options.grants.verify(grant, { path: grant.path, purpose: "backup_output" })) {
+    if (grant === undefined || this.options.grants?.verify(grant, { path: grant.path, purpose: "backup_output" }) !== true) {
       throw amberError("unauthenticated", "backup destination grant rejected", { code: "unauthenticated.file_grant" });
     }
     const target = grant.path;
@@ -311,7 +429,60 @@ export class BackupExportService {
     return target;
   }
 
-  private admit(body: z.output<typeof backupExportRequestSchema>, target: string, release: Release): BackupExportAcceptedDto {
+  /** Where an original is read: the user's own path in the desktop client, the upload's file in the data directory on a server. */
+  private originalPath(row: BackupMediaRow): string {
+    return this.options.server === undefined ? row.storageRef : this.options.server.files.pathOf(row.storageRef);
+  }
+
+  /**
+   * The file name an original had, kept in the header for a restore to name it by. An upload
+   * is stored under its asset id only, so its display name is all that remains of it.
+   */
+  private originalNameOf(row: BackupMediaRow): string {
+    if (this.options.server !== undefined) {
+      return row.displayName ?? row.assetId;
+    }
+    return basename(row.storageRef.replace(/\\/g, "/")) || row.assetId;
+  }
+
+  /** The bytes an export of `body` would write: the database and every included file, as registered. */
+  private plannedBytes(body: z.output<typeof backupExportRequestSchema>): number {
+    const { originals, caches } = this.options.store.listBackupMedia();
+    const excluded = new Set(body.excludeOriginals);
+    const files = [...(body.includeOriginals ? originals.filter((row) => !excluded.has(row.assetId)) : []), ...(body.includeCache ? caches : [])];
+    // The snapshot is staged beside the archive until the archive is complete.
+    return 2 * this.options.store.databaseBytes() + files.reduce((sum, row) => sum + row.sizeBytes, 0) + BACKUP_HEADER_MAX_BYTES;
+  }
+
+  private archiveRef(jobId: string): string {
+    return `${SERVER_BACKUP_EXPORT_REF}/${jobId}.${BACKUP_FILE_EXTENSION}`;
+  }
+
+  private expireIfDue(job: Job): void {
+    const expiresAt = job.dto.result?.expiresAt;
+    if (job.file !== undefined && expiresAt !== undefined && this.now() >= expiresAt) {
+      this.dropFile(job);
+    }
+  }
+
+  /** The download is gone for good: the file, its link and its timer. */
+  private dropFile(job: Job): void {
+    const ref = job.file;
+    job.file = undefined;
+    if (job.expiry !== undefined) clearTimeout(job.expiry);
+    job.expiry = undefined;
+    if (job.dto.result !== undefined) {
+      delete job.dto.result.downloadPath;
+      delete job.dto.result.expiresAt;
+    }
+    if (ref !== undefined && this.options.server !== undefined) {
+      void this.options.server.files
+        .remove(ref)
+        .catch((error: unknown) => this.options.logger.warn("backup_export_file_remove_failed", { error: (error as NodeJS.ErrnoException).code ?? "error" }));
+    }
+  }
+
+  private admit(body: z.output<typeof backupExportRequestSchema>, target: string, release: Release, presetJobId?: string): BackupExportAcceptedDto {
     const unfinished = this.options.repository.withTransaction((scope) => scope.tasks.listUnfinished().length);
     if (unfinished > 0) {
       throw amberError("conflict", "tasks are unfinished", { code: "conflict.tasks_unfinished" });
@@ -340,13 +511,13 @@ export class BackupExportService {
     if (!enough) {
       throw amberError("disk_low", "not enough free space for the backup");
     }
-    const unreadable = includedOriginals.find((row) => unreadableReason(row.storageRef) !== undefined);
+    const unreadable = includedOriginals.find((row) => unreadableReason(this.originalPath(row)) !== undefined);
     if (unreadable !== undefined) {
       throw amberError("media_changed", "an original cannot be read; estimate again");
     }
 
     const { accepted, dropped } = filterUiPreferences(body.uiPreferences);
-    const jobId = this.newId();
+    const jobId = presetJobId ?? this.newId();
     const startedAt = this.now();
     const stagingDir = join(this.options.exportDir, jobId);
     const recordPath = join(this.options.exportDir, `${jobId}.json`);
@@ -365,8 +536,8 @@ export class BackupExportService {
       ...includedOriginals.map((row) => ({
         kind: "original" as const,
         assetId: row.assetId,
-        archivePath: originalArchivePath(row.assetId, fileNameOf(row.storageRef)),
-        sourcePath: row.storageRef,
+        archivePath: originalArchivePath(row.assetId, this.options.server === undefined ? fileNameOf(row.storageRef) : this.originalNameOf(row)),
+        sourcePath: this.originalPath(row),
         sizeBytes: row.sizeBytes,
         ...(row.fingerprint === undefined ? {} : { fingerprint: row.fingerprint }),
       })),
@@ -406,6 +577,7 @@ export class BackupExportService {
       includes: { originals: body.includeOriginals, cache: body.includeCache },
       uiPreferences: accepted,
       preferencesDropped: dropped,
+      originalNames: new Map(includedOriginals.map((row) => [row.assetId, this.originalNameOf(row)])),
       originalBytes: includedOriginals.reduce((sum, row) => sum + row.sizeBytes, 0),
       cacheBytes: includedCaches.reduce((sum, row) => sum + row.sizeBytes, 0),
     };
@@ -463,6 +635,15 @@ export class BackupExportService {
         cache: header.cache.length,
         preferencesDropped: plan.preferencesDropped,
       };
+      if (this.options.server !== undefined) {
+        const expiresAt = this.now() + BACKUP_EXPORT_TTL_MS;
+        job.file = this.archiveRef(job.dto.jobId);
+        job.dto.result.fileName = `Amber-${localStamp(plan.createdAt)}.${BACKUP_FILE_EXTENSION}`;
+        job.dto.result.downloadPath = `/api/backup/exports/${job.dto.jobId}/file`;
+        job.dto.result.expiresAt = expiresAt;
+        job.expiry = setTimeout(() => this.expireIfDue(job), BACKUP_EXPORT_TTL_MS + 1);
+        job.expiry.unref();
+      }
       // The estimate summed registered sizes; the archive is what was actually written.
       this.options.logger.info("backup_export_finished", { jobId: job.dto.jobId, estimatedBytes, sizeBytes: result.sizeBytes });
     } catch (error) {
@@ -481,7 +662,7 @@ export class BackupExportService {
     const cache = plan.files.filter((file) => file.kind === "cache");
     const header = backupHeaderSchema.safeParse({
       formatVersion: 1,
-      mode: "local",
+      mode: this.options.server === undefined ? "local" : "server",
       amberVersion: this.options.version,
       schemaVersion: summary.schemaVersion,
       createdAt: plan.createdAt,
@@ -493,7 +674,7 @@ export class BackupExportService {
       originals: originals.map((file) => ({
         assetId: file.assetId,
         archivePath: file.archivePath,
-        originalName: basename(file.sourcePath.replace(/\\/g, "/")) || file.assetId,
+        originalName: plan.originalNames.get(file.assetId) ?? file.assetId,
         sizeBytes: file.sizeBytes,
         fingerprint: file.fingerprint ?? null,
       })),
@@ -516,6 +697,8 @@ interface ExportPlan {
   files: BackupArchiveFile[];
   rows: Map<string, BackupMediaRow>;
   excludedOriginals: string[];
+  /** The file name each included original had, by asset id. */
+  originalNames: Map<string, string>;
   includes: { originals: boolean; cache: boolean };
   uiPreferences: Record<string, string>;
   preferencesDropped: DroppedPreference[];

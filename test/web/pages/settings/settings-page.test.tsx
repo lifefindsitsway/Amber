@@ -33,7 +33,7 @@ describe("SettingsPage", () => {
     expect(screen.getByRole("link", { name: "备份与恢复" })).toBeTruthy();
   });
 
-  it("puts 「凭据重置」 between the platform accounts and the templates in the desktop client only", async () => {
+  it("puts 「凭据重置」 between the platform accounts and the templates in the desktop client", async () => {
     fakeShell.desktop = true;
     mockApi({
       "GET /api/version": { body: VERSION },
@@ -50,16 +50,52 @@ describe("SettingsPage", () => {
     expect(screen.getByRole("button", { name: "重置全部凭据" })).toBeTruthy();
   });
 
-  it("sends /settings/credentials to models in server mode, where the reset lives in the administration page", async () => {
-    mockApi({ "GET /api/providers": { body: { items: [] } }, "GET /api/settings": { body: { theme: "light", language: "zh-CN", shortcuts: {}, updatedAt: 1 } } });
+  it("lists the credential reset in server mode as well, where it opens the same section", async () => {
+    mockApi({
+      "GET /api/version": { body: { ...VERSION, mode: "server" } },
+      "GET /api/auth/me": { body: { userId: "u1", role: "admin", mode: "server", mustChangePassword: false } },
+      "GET /api/settings": { body: { theme: "light", language: "zh-CN", shortcuts: {}, updatedAt: 1 } },
+    });
     const { container } = renderApp(<SettingsPage />, { route: "/settings/credentials", path: "/settings/:section", mode: "server" });
-    await waitFor(() => expect(container.querySelector("[data-settings-section]")?.getAttribute("data-settings-section")).toBe("models"));
+    expect(container.querySelector("[data-settings-section]")?.getAttribute("data-settings-section")).toBe("credentials");
+    expect(screen.getByRole("heading", { level: 2, name: "凭据重置" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "重置全部凭据" })).toBeTruthy();
   });
 
-  it("sends /settings/credentials to models in server mode and keeps /settings/backup for content packs", async () => {
-    mockApi({ "GET /api/providers": { body: { items: [] } }, "GET /api/settings": { body: { theme: "light", language: "zh-CN", shortcuts: {}, updatedAt: 1 } } });
-    const { container } = renderApp(<SettingsPage />, { route: "/settings/credentials", path: "/settings/:section", mode: "server" });
+  it("lists the outbound allowlist last in server mode only, and sends it to models in local mode", async () => {
+    mockApi({
+      "GET /api/version": { body: { ...VERSION, mode: "server" } },
+      "GET /api/auth/me": { body: { userId: "u1", role: "admin", mode: "server", mustChangePassword: false } },
+      "GET /api/settings": { body: { theme: "light", language: "zh-CN", shortcuts: {}, updatedAt: 1 } },
+      "GET /api/admin/network-allowlist": { body: { origins: [] } },
+    });
+    const first = renderApp(<SettingsPage />, { route: "/settings/network", path: "/settings/:section", mode: "server" });
+    expect(screen.getByRole("heading", { level: 2, name: "出网白名单" })).toBeTruthy();
+    expect(await screen.findByLabelText(/允许的 origin/)).toBeTruthy();
+    first.unmount();
+    fakeShell.desktop = true;
+    mockApi({ "GET /api/version": { body: VERSION }, "GET /api/providers": { body: { items: [] } }, "GET /api/settings": { body: { theme: "light", language: "zh-CN", shortcuts: {}, updatedAt: 1 } } });
+    const { container } = renderApp(<SettingsPage />, { route: "/settings/network", path: "/settings/:section", mode: "local" });
     await waitFor(() => expect(container.querySelector("[data-settings-section]")?.getAttribute("data-settings-section")).toBe("models"));
+    expect(screen.queryByRole("link", { name: "出网白名单" })).toBeNull();
+  });
+
+  it("lists the same eleven sections in the desktop client and in server mode, which adds the outbound allowlist last", async () => {
+    const desktop = ["/settings/models", "/settings/transcription", "/settings/other-models", "/settings/web-search", "/settings/platform-accounts", "/settings/credentials", "/settings/templates", "/settings/terminology", "/settings/storage", "/settings/backup", "/settings/shortcuts"];
+    for (const mode of ["local", "server"] as const) {
+      fakeShell.desktop = mode === "local";
+      mockApi({
+        "GET /api/version": { body: { ...VERSION, mode } },
+        "GET /api/auth/me": { body: { userId: "u1", role: "admin", mode, mustChangePassword: false } },
+        "GET /api/settings": { body: { theme: "light", language: "zh-CN", shortcuts: {}, updatedAt: 1 } },
+      });
+      const { unmount } = renderApp(<SettingsPage />, { route: "/settings/shortcuts", path: "/settings/:section", mode });
+      const nav = screen.getByRole("navigation");
+      const expected = mode === "server" ? [...desktop, "/settings/network"] : desktop;
+      await waitFor(() => expect([...nav.querySelectorAll("a")].map((link) => link.getAttribute("href"))).toEqual(expected));
+      expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("功能设置");
+      unmount();
+    }
   });
 
   it("lists the same feature sections in both run modes, without appearance, about, account or admin", async () => {
@@ -72,7 +108,11 @@ describe("SettingsPage", () => {
       });
       const { unmount } = renderApp(<SettingsPage />, { route: "/settings/shortcuts", path: "/settings/:section", mode });
       const nav = screen.getByRole("navigation");
-      expect([...nav.querySelectorAll("a")].map((link) => link.getAttribute("href"))).toEqual(expected);
+      const hrefs = [...nav.querySelectorAll("a")].map((link) => link.getAttribute("href"));
+      // The two server-mode additions aside, both run modes list the same feature sections.
+      if (mode === "local") expect(hrefs).toEqual(expected);
+      expect(hrefs.filter((href) => href !== "/settings/credentials" && href !== "/settings/network")).toEqual(expected);
+      expect(hrefs.some((href) => href?.startsWith("/admin") === true)).toBe(false);
       expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("功能设置");
       expect(screen.getByRole("link", { name: "提示词模板" }).getAttribute("href")).toBe("/settings/templates");
       unmount();

@@ -34,8 +34,7 @@ import type { LocalMediaIngest } from "../ports/local-media-ingest.ts";
 import type { Logger } from "../ports/logger.ts";
 import type { Repository } from "../ports/repository.ts";
 import type { ContentPackEngine, PackExportBuild, PackExportMedia } from "./content-pack-engine.ts";
-import { localStamp, PackJobSlots, packWorkPaths, quotaShortfall, sha256OfFile } from "./content-pack-jobs.ts";
-import type { StorageQuota } from "./storage-quota.ts";
+import { localStamp, PackJobSlots, packWorkPaths, sha256OfFile } from "./content-pack-jobs.ts";
 
 /** FAT and DrvFs keep modification times to whole seconds (FAT to two). */
 const RECORD_TIME_SLACK_MS = 2000;
@@ -75,11 +74,6 @@ export interface ContentPackExportServiceOptions {
   newId?: () => string;
   /** Free bytes of the volume holding `path` (local mode destination). */
   freeBytes?: (path: string) => number;
-  /**
-   * Server mode: per-user storage limits. The pack waits in the data directory until it is
-   * downloaded, so it counts against the user's limit like an upload would.
-   */
-  quota?: Pick<StorageQuota, "usage">;
   /**
    * False until the start-up recovery has finished. It clears the jobs' working directory,
    * so no job may start before.
@@ -157,7 +151,7 @@ export class ContentPackExportService {
   /**
    * `POST /content-packs/exports`. In order: the destination grant (local mode), the engine's
    * check of the selection, the start-up recovery has finished (`conflict.starting_up`), the
-   * disk watermark and the storage limit (server mode), the user's job slot and
+   * disk watermark (server mode), the user's job slot and
    * the cache gate's shared lease; the exact space is checked once the documents exist.
    */
   async start(principal: RequestPrincipal, request: ContentPackExportRequest): Promise<ContentPackJobAcceptedDto> {
@@ -171,8 +165,6 @@ export class ContentPackExportService {
     if (this.options.mode === "server") {
       const low = await diskLowError(this.options.disk, this.options.settings.effective());
       if (low !== undefined) throw new AmberError(low, "disk below the low-water mark");
-      // A user already at the limit is told now, not after the documents were built.
-      await this.checkQuota(principal, 1);
     }
     const jobId = this.newId();
     this.slots.claim(owner, jobId);
@@ -354,7 +346,6 @@ export class ContentPackExportService {
       job.dto.bytesTotal = entries.reduce((sum, entry) => sum + ("bytes" in entry ? entry.bytes.length : entry.size), 0);
       const need = job.dto.bytesTotal + (entries.length + 2) * FRAMING_BYTES_PER_ENTRY;
       await this.checkSpace(target, need);
-      if (target === undefined) await this.checkQuota(principal, need);
       const destination = target ?? serverFile;
       if (target === undefined) {
         await mkdir(dirname(serverFile), { recursive: true });
@@ -484,13 +475,6 @@ export class ContentPackExportService {
     if (low !== undefined) {
       throw new AmberError(low, "not enough free space for the content pack");
     }
-  }
-
-  private async checkQuota(principal: RequestPrincipal, need: number): Promise<void> {
-    const quota = this.options.quota;
-    if (quota === undefined) return;
-    const shortfall = quotaShortfall(await quota.usage(principal), need);
-    if (shortfall !== undefined) throw shortfall;
   }
 
   private expireIfDue(job: ExportJob): void {

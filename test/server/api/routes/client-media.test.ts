@@ -198,8 +198,8 @@ describe("PUT /api/media/:assetId/relink [client]", () => {
   });
 });
 
-describe("GET /api/media/burn-outputs [client]", () => {
-  it("lists only available temporary assets of burn Tasks, oldest first, with the Content title", async () => {
+describe("GET /api/media/burn-outputs", () => {
+  it.each(["local", "server"] as const)("%s mode: lists only available temporary assets of burn Tasks, oldest first, with the Content title", async (mode) => {
     const s = stack();
     const contentId = createLocalContent(s.h);
     s.h.db.prepare("UPDATE content SET title = ? WHERE id = ?").run("Lecture", contentId);
@@ -213,7 +213,7 @@ describe("GET /api/media/burn-outputs [client]", () => {
     insertAsset(s, contentId, { kind: "extracted_audio", taskId: burn, createdAt: 60 });
     insertAsset(s, contentId, { kind: "temporary", taskId: burn, createdAt: 70, availability: "missing" });
     insertAsset(s, contentId, { kind: "platform_cache", retentionPolicy: "evictable", createdAt: 80 });
-    const { app } = await s.app("local");
+    const { app } = await s.app(mode);
     const response = await app.inject({ method: "GET", url: "/api/media/burn-outputs", headers: auth });
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual([
@@ -368,10 +368,11 @@ describe("GET / PUT /api/media/cache-location [client]", () => {
   });
 });
 
-describe("interrupted cache replacements [client]", () => {
-  it("lists a hold with the cache location and settles it by keeping the current file", async () => {
+describe("interrupted cache replacements", () => {
+  // The record names a new asset that never got a row: what a crash before registration leaves.
+  it.each(["local", "server"] as const)("%s mode: lists a hold whose asset has no row with the cache location and settles it by keeping the current file", async (mode) => {
     const s = stack();
-    const { app } = await s.app("local");
+    const { app } = await s.app(mode);
     const dir = s.stores.cache.scratchPath("01HELDASSET");
     mkdirSync(dir, { recursive: true });
     const record = { v: 1 as const, targetRef: "media/课 [720P].mp4", newAssetId: "01HELDASSET", newSizeBytes: 3, newDigest: sha256(Buffer.from("new")) };
@@ -495,48 +496,48 @@ describe("GET /api/contents/:id/cache-media/qualities [client]", () => {
   });
 });
 
-describe("client-only routes in server mode", () => {
-  it("does not register the client media routes or import-browser", async () => {
+describe("media route groups per mode", () => {
+  const CACHE_GROUP = [
+    "GET /api/contents/:id/cache-media/qualities",
+    "POST /api/contents/:id/cache-media/inspect",
+    "POST /api/contents/:id/cache-media",
+    "GET /api/media/cache-location",
+    "PUT /api/media/cache-location",
+    "POST /api/media/cache-location/holds/:assetId/keep",
+    "POST /api/media/cache-location/holds/:assetId/restore",
+  ];
+  const BURN_GROUP = ["POST /api/contents/:id/burn", "GET /api/media/burn-outputs"];
+  const LOCAL_GROUP = ["PUT /api/media/:assetId/relink", "POST /api/media/:assetId/save-grant"];
+  const SERVER_ONLY = ["GET /api/media/:assetId", "HEAD /api/media/:assetId", "GET /api/media/:assetId/download", "HEAD /api/media/:assetId/download"];
+  const MEDIA_ROUTES = [...CACHE_GROUP, ...BURN_GROUP, ...LOCAL_GROUP, ...SERVER_ONLY, "DELETE /api/media/:assetId"];
+  const mediaRoutesOf = (routes: BuiltApp["routes"]) =>
+    routes.map((route) => `${route.method} ${route.url}`).filter((route) => MEDIA_ROUTES.includes(route)).sort();
+
+  it("server mode registers the cache and burn groups, playback and download, but not the local-only group", async () => {
     const s = stack();
-    const contentId = createLocalContent(s.h);
     const { app, routes } = await s.app("server");
-    const requests = [
-      { method: "POST", url: `/api/contents/${contentId}/cache-media`, payload: {} },
-      { method: "POST", url: `/api/contents/${contentId}/burn`, payload: { revisionId: "r", mode: "original" } },
+    expect(mediaRoutesOf(routes)).toEqual([...CACHE_GROUP, ...BURN_GROUP, ...SERVER_ONLY, "DELETE /api/media/:assetId"].sort());
+    const absent = [
       { method: "PUT", url: `/api/media/${s.h.newId()}/relink`, payload: { path: "/x", grant: s.grant("/x", "relink") } },
-      { method: "GET", url: "/api/media/burn-outputs" },
       { method: "POST", url: `/api/media/${s.h.newId()}/save-grant` },
-      { method: "GET", url: "/api/media/cache-location" },
-      { method: "PUT", url: "/api/media/cache-location", payload: { useDefault: true } },
-      { method: "POST", url: `/api/contents/${contentId}/cache-media/inspect`, payload: {} },
-      { method: "GET", url: `/api/contents/${contentId}/cache-media/qualities` },
-      { method: "POST", url: `/api/media/cache-location/holds/${s.h.newId()}/keep` },
-      { method: "POST", url: `/api/media/cache-location/holds/${s.h.newId()}/restore` },
       { method: "POST", url: "/api/platform-accounts/youtube/import-browser", payload: {} },
     ] as const;
-    for (const request of requests) {
+    for (const request of absent) {
       const response = await app.inject({ ...request, headers: auth });
       expect(response.statusCode, `${request.method} ${request.url}`).toBe(404);
     }
-    const urls = routes.map((route) => `${route.method} ${route.url}`);
-    for (const route of [
-      "POST /api/contents/:id/cache-media",
-      "POST /api/contents/:id/cache-media/inspect",
-      "GET /api/contents/:id/cache-media/qualities",
-      "POST /api/contents/:id/burn",
-      "PUT /api/media/:assetId/relink",
-      "GET /api/media/burn-outputs",
-      "POST /api/media/:assetId/save-grant",
-      "GET /api/media/cache-location",
-      "PUT /api/media/cache-location",
-      "POST /api/platform-accounts/youtube/import-browser",
-    ]) {
-      expect(urls).not.toContain(route);
-    }
-    const local = await s.app("local");
-    expect(local.routes.map((route) => `${route.method} ${route.url}`)).toEqual(
-      expect.arrayContaining(["GET /api/contents/:id/cache-media/qualities", "GET /api/media/burn-outputs", "GET /api/media/cache-location", "PUT /api/media/cache-location", "POST /api/platform-accounts/youtube/import-browser"]),
-    );
+    expect(routes.map((route) => `${route.method} ${route.url}`)).not.toContain("POST /api/platform-accounts/youtube/import-browser");
+    // The cache location answers with the default directory inside the data directory.
+    const location = await app.inject({ method: "GET", url: "/api/media/cache-location", headers: auth });
+    expect(location.statusCode).toBe(200);
+    expect(cacheLocationDtoSchema.parse(location.json())).toMatchObject({ path: join(s.h.dir, "media"), isDefault: true, available: true, holds: [] });
+  });
+
+  it("local mode keeps every client media route and gains neither playback nor download", async () => {
+    const s = stack();
+    const { routes } = await s.app("local");
+    expect(mediaRoutesOf(routes)).toEqual([...CACHE_GROUP, ...BURN_GROUP, ...LOCAL_GROUP, "DELETE /api/media/:assetId"].sort());
+    expect(routes.map((route) => `${route.method} ${route.url}`)).toContain("POST /api/platform-accounts/youtube/import-browser");
   });
 });
 

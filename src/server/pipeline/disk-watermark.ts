@@ -42,10 +42,13 @@ export async function diskLowError(probe: DiskUsageProbe, settings: InstanceSett
 }
 
 /**
- * `disk_low` when the volume is below the low-water mark now, or would be once `plannedBytes`
- * more are written to it — the check a known-size output gets before it starts.
+ * `disk_low` when the data directory is below the low-water mark now, or would be once
+ * `plannedBytes` more are written into it — the check a known-size output gets before it starts.
+ * The planned bytes land inside the data directory, so they both grow its size against
+ * `maxDataGB` and shrink the free space of its volume.
  */
 export async function diskLowAfterWriting(probe: DiskUsageProbe, settings: InstanceSettings, plannedBytes: number): Promise<AppError | undefined> {
   const usage = await probe.diskUsage();
-  return belowWatermark(usage, settings) || belowWatermark({ ...usage, freeBytes: usage.freeBytes - plannedBytes }, settings) ? appError("disk_low") : undefined;
+  const after = { ...usage, usedBytes: usage.usedBytes + plannedBytes, freeBytes: usage.freeBytes - plannedBytes };
+  return belowWatermark(usage, settings) || belowWatermark(after, settings) ? appError("disk_low") : undefined;
 }

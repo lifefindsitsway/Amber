@@ -53,10 +53,9 @@ export function compareCacheQuality(a: MediaAssetDto, b: MediaAssetDto): number 
 
 /**
  * Where this run reads platform caches from, which decides what counts as a local cache:
- * `desktop` reads the files the client keeps (a video or an audio cache); `server` streams
- * them over `GET /api/media` and offers video caches only (they come from imported content
- * packs; an audio cache there is never played); `none` (a local backend in a plain browser)
- * reads none.
+ * `desktop` reads the files the client keeps; `server` streams the ones the server keeps over
+ * `GET /api/media` (a video or an audio cache either way); `none` (a local backend in a plain
+ * browser) reads none.
  */
 export type CacheReader = "desktop" | "server" | "none";
 
@@ -87,9 +86,8 @@ export function playableVideoCaches(content: Media, reader: CacheReader = "deskt
   return content.media.filter((item) => isVideoCache(item) && readable(item, reader)).sort(compareCacheQuality);
 }
 
-/** The newest audio cache the desktop client can read; a Content holds at most one. Other readers play none. */
+/** The newest audio cache `reader` can play; a Content holds at most one. */
 function playableAudioCache(content: Media, reader: CacheReader): MediaAssetDto | undefined {
-  if (reader !== "desktop") return undefined;
   return content.media
     .filter((item) => item.kind === "platform_cache" && isAudioOnly(item) && readable(item, reader))
     .reduce<MediaAssetDto | undefined>((newest, item) => (newest === undefined || item.createdAt > newest.createdAt ? item : newest), undefined);
@@ -111,7 +109,7 @@ export function allPlayableCaches(content: Media, reader: CacheReader = "desktop
 
 /**
  * The cache the local player switches to: the best video cache when there is one, else the
- * audio cache, which plays without a picture (`audioOnly`; the desktop client only).
+ * audio cache, which plays without a picture (`audioOnly`).
  */
 export function playableCache(content: Media): { asset: LocalAsset; audioOnly: boolean } | undefined;
 export function playableCache(content: Media, reader: CacheReader): { asset: MediaAssetDto; audioOnly: boolean } | undefined;
@@ -137,10 +135,10 @@ export function localPlayable(content: Media, assetId?: string): LocalAsset | un
  */
 export function playbackAsset(content: Media, mode: ApiClient["mode"], desktop: boolean, assetId?: string): MediaAssetDto | undefined {
   if (mode === "server") {
-    // An upload is the original and comes first; a platform video plays its video caches only.
+    // An upload is the original and comes first; then the chosen or best video cache, then the audio cache.
     const upload = content.media.find((item) => item.kind === "managed_upload" && item.availability === "available");
     const videos = playableVideoCaches(content, "server");
-    return upload ?? (assetId === undefined ? undefined : videos.find((item) => item.id === assetId)) ?? videos[0];
+    return upload ?? (assetId === undefined ? undefined : videos.find((item) => item.id === assetId)) ?? playableCache(content, "server")?.asset;
   }
   return desktop ? localPlayable(content, assetId) : undefined;
 }
@@ -151,8 +149,16 @@ async function urlOfAsset(asset: MediaAssetDto, client: Pick<ApiClient, "mode" |
 }
 
 /**
+ * Where the browser downloads a platform cache the server keeps (server mode): an attachment
+ * the browser saves under the file's own name.
+ */
+export function mediaDownloadUrl(assetId: string, client: Pick<ApiClient, "url">): string {
+  return client.url(`/api/media/${encodeURIComponent(assetId)}/download`);
+}
+
+/**
  * URL the `<video>` player streams from, when there is one. The server mode serves uploads
- * and video caches over `/api/media`; the desktop client reads the original local file
+ * and platform caches over `/api/media`; the desktop client reads the original local file
  * or a platform cache (video before audio) through its asset protocol. A local backend
  * outside the desktop client has no player source.
  */

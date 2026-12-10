@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { LOGIN_BACKOFF_BASE_MS, LOGIN_BACKOFF_MAX_MS, LOGIN_RATE_PER_MIN, SESSION_SLIDING_DAYS, SESSION_TOUCH_INTERVAL_MIN } from "../../../../src/shared/defaults.ts";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { LOGIN_BACKOFF_BASE_MS, LOGIN_RATE_PER_MIN, SESSION_ABSOLUTE_MAX_DAYS, SESSION_SLIDING_DAYS, SESSION_TOUCH_INTERVAL_MIN } from "../../../../src/shared/defaults.ts";
 import { authMeDtoSchema, versionDtoSchema } from "../../../../src/shared/dto/system.ts";
 import { cookieOf, createServerApp, CSRF_HEADERS, PASSWORD, PUBLIC_ORIGIN, type ServerApp } from "../../../fixtures/server/server-app.ts";
 
@@ -65,6 +65,24 @@ describe("POST /api/auth/login", () => {
     expect(wrong.headers["set-cookie"]).toBeUndefined();
   });
 
+  it("spends the same work on an unknown user and a wrong password: one verification against a hash of the same parameters", async () => {
+    const s = await serverApp();
+    await s.addUser("alice");
+    const verify = vi.spyOn(s.hasher, "verify");
+    const attempt = async (username: string) => {
+      verify.mockClear();
+      const response = await s.app.inject({ method: "POST", url: "/api/auth/login", headers: CSRF_HEADERS, payload: { username, password: "wrong password!" } });
+      expect(verify).toHaveBeenCalledTimes(1);
+      const hash = verify.mock.calls[0]?.[0] as string;
+      return { status: response.statusCode, body: response.body, headers: Object.keys(response.headers).sort(), parameters: hash.split("$").slice(1, 4).join("$") };
+    };
+    // The first unknown name creates the stand-in hash; compare the attempts after it.
+    await attempt("nobody");
+    const unknown = await attempt("nobody-else");
+    const wrong = await attempt("alice");
+    expect(unknown).toEqual(wrong);
+  });
+
   it("refuses a suspended account only after the password matched", async () => {
     const s = await serverApp();
     const id = await s.addUser("alice");
@@ -99,7 +117,7 @@ describe("login throttling", () => {
     });
   }
 
-  it("answers 429 with an exponentially growing Retry-After once failures exceed LOGIN_RATE_PER_MIN", async () => {
+  it("answers 429 once failures reach LOGIN_RATE_PER_MIN; refusals during a block only report the time left", async () => {
     const s = await serverApp();
     await s.addUser("alice");
     for (let attempt = 0; attempt < LOGIN_RATE_PER_MIN; attempt += 1) {
@@ -112,20 +130,43 @@ describe("login throttling", () => {
       expect(limited.json().error.class).toBe("rate_limited");
       retryAfters.push(Number(limited.headers["retry-after"]));
     }
-    expect(retryAfters).toEqual([1, 2, 4, 8].map((factor) => Math.ceil(Math.min(LOGIN_BACKOFF_BASE_MS * factor, LOGIN_BACKOFF_MAX_MS) / 1000)));
-    // Even the right password waits out the backoff.
+    // Hammering does not lengthen the block.
+    const block = Math.ceil(LOGIN_BACKOFF_BASE_MS / 1000);
+    expect(retryAfters).toEqual([block, block, block, block]);
+    s.clock.now += LOGIN_BACKOFF_BASE_MS / 2;
+    expect(Number((await fail(s, "alice")).headers["retry-after"])).toBe(Math.ceil(LOGIN_BACKOFF_BASE_MS / 2 / 1000));
+    // Even the right password waits out the block.
     const blocked = await s.app.inject({ method: "POST", url: "/api/auth/login", headers: CSRF_HEADERS, payload: { username: "alice", password: PASSWORD }, remoteAddress: "203.0.113.9" });
     expect(blocked.statusCode).toBe(429);
+    // Once it is over, the failures still in the window start the next, longer block.
+    s.clock.now += LOGIN_BACKOFF_BASE_MS / 2;
+    expect(Number((await fail(s, "alice")).headers["retry-after"])).toBe(Math.ceil((2 * LOGIN_BACKOFF_BASE_MS) / 1000));
   });
 
-  it("caps the backoff at LOGIN_BACKOFF_MAX_MS and forgets failures after the window", async () => {
+  it("forgets failures after the window", async () => {
     const s = await serverApp();
     for (let attempt = 0; attempt < LOGIN_RATE_PER_MIN; attempt += 1) await fail(s, "ghost");
-    let last = 0;
-    for (let k = 0; k < 20; k += 1) last = Number((await fail(s, "ghost")).headers["retry-after"]);
-    expect(last).toBe(Math.ceil(LOGIN_BACKOFF_MAX_MS / 1000));
-    s.clock.now += LOGIN_BACKOFF_MAX_MS + MINUTE;
+    expect((await fail(s, "ghost")).statusCode).toBe(429);
+    s.clock.now += LOGIN_BACKOFF_BASE_MS + MINUTE;
     expect((await fail(s, "ghost")).statusCode).toBe(401);
+  });
+
+  it("logs login_failed per failed check and login_blocked once per block, with the client address and nothing else of the attempt", async () => {
+    const lines: string[] = [];
+    const s = await serverApp({ log: { write: (line) => void lines.push(line) }, trustedProxyCidrs: ["10.0.0.0/8"] });
+    await s.addUser("alice");
+    const viaProxy = { "x-test-peer": "10.1.2.3", "x-forwarded-for": "192.0.2.77" };
+    for (let attempt = 0; attempt < LOGIN_RATE_PER_MIN + 3; attempt += 1) await fail(s, "alice", viaProxy);
+    const records = lines.map((line) => JSON.parse(line) as Record<string, unknown>).filter((record) => record["msg"] === "login_failed" || record["msg"] === "login_blocked");
+    expect(records.map((record) => record["msg"])).toEqual([...Array<string>(LOGIN_RATE_PER_MIN).fill("login_failed"), "login_blocked"]);
+    for (const record of records) {
+      expect(record["ip"]).toBe("192.0.2.77");
+      expect(JSON.stringify(record)).not.toMatch(/alice|wrong password/);
+    }
+    // A later block logs its start again.
+    s.clock.now += LOGIN_BACKOFF_BASE_MS;
+    await fail(s, "alice", viaProxy);
+    expect(lines.filter((line) => line.includes('"msg":"login_blocked"'))).toHaveLength(2);
   });
 
   it("counts per source IP across usernames, and a success clears only the username bucket", async () => {
@@ -213,6 +254,34 @@ describe("sessions", () => {
       at: s.clock.now,
       until: s.clock.now + SESSION_SLIDING_DAYS * DAY,
     });
+  });
+
+  it("end SESSION_ABSOLUTE_MAX_DAYS after login however often they are used; renewals and the cookie never reach past that", async () => {
+    const s = await serverApp();
+    await s.addUser("alice");
+    const cookie = await s.login("alice");
+    const deadline = s.clock.now + SESSION_ABSOLUTE_MAX_DAYS * DAY;
+    const step = (SESSION_SLIDING_DAYS - 1) * DAY;
+    while (s.clock.now + step < deadline) {
+      s.clock.now += step;
+      const used = await s.app.inject({ method: "GET", url: "/api/auth/me", headers: { cookie } });
+      expect(used.statusCode).toBe(200);
+      const expires = Date.parse(/Expires=([^;]+)/.exec(String(used.headers["set-cookie"]))?.[1] ?? "");
+      expect(expires).toBeLessThanOrEqual(Math.floor(deadline / 1000) * 1000);
+      expect((s.h.db.prepare("SELECT expires_at AS until FROM session").get() as { until: number }).until).toBeLessThanOrEqual(deadline);
+    }
+    s.clock.now = deadline;
+    expect((await s.app.inject({ method: "GET", url: "/api/auth/me", headers: { cookie } })).statusCode).toBe(401);
+  });
+
+  it("apply the absolute limit to sessions stored with a later expiry", async () => {
+    const s = await serverApp();
+    await s.addUser("alice");
+    const cookie = await s.login("alice");
+    // As stored before the limit existed: created long ago, slid far ahead.
+    const createdAt = s.clock.now - SESSION_ABSOLUTE_MAX_DAYS * DAY;
+    s.h.db.prepare("UPDATE session SET created_at = ?, expires_at = ?").run(createdAt, s.clock.now + SESSION_SLIDING_DAYS * DAY);
+    expect((await s.app.inject({ method: "GET", url: "/api/auth/me", headers: { cookie } })).statusCode).toBe(401);
   });
 
   it("expire after SESSION_SLIDING_DAYS without use, and die with a suspension or revocation", async () => {

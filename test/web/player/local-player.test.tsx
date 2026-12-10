@@ -1004,6 +1004,14 @@ describe("LocalPlayer frame height", () => {
     expect(again.root.className).not.toContain("transition-[height]");
   });
 
+  it("remembers the ratio under `ratioSourceId` when the source id changes with every session", () => {
+    const first = inColumn({ src: "/s1.mp4", activeSourceId: "play-1", ratioSourceId: "stream", ratioScope: SCOPE });
+    metadata(first.video(), 1080, 1920);
+    first.unmount();
+    const again = inColumn({ src: "/s2.mp4", activeSourceId: "play-2", ratioSourceId: "stream", ratioScope: SCOPE });
+    expect(heightOf(again.root)).toBeCloseTo(PLAYER_PORTRAIT_MAX_VIEWPORT_RATIO * 800);
+  });
+
   it("does not use a ratio remembered for another file, Content or user", () => {
     const first = inColumn({ src: "/tall.mp4", activeSourceId: "a1", ratioScope: SCOPE });
     metadata(first.video(), 1080, 1920);
@@ -1108,5 +1116,76 @@ describe("LocalPlayer frame height", () => {
     expect(root.style.height).toBe("");
     fireEvent.keyDown(root, { key: "Escape" });
     expect(heightOf(root)).toBeCloseTo(PLAYER_PORTRAIT_MAX_VIEWPORT_RATIO * 800);
+  });
+});
+
+describe("LocalPlayer handing failed sources to the page", () => {
+  function Host(props: { onSourceError: () => void; source: { id: string; src: string } }) {
+    return <LocalPlayer src={props.source.src} activeSourceId={props.source.id} autoplay onSourceError={props.onSourceError} />;
+  }
+
+  function mount(onSourceError: () => void) {
+    const controller = new PlayerController();
+    const view = (source: { id: string; src: string }) => (
+      <PlayerControllerProvider controller={controller}>
+        <Host onSourceError={onSourceError} source={source} />
+      </PlayerControllerProvider>
+    );
+    const result = render(view({ id: "p1", src: "/p1.mp4" }));
+    const current = () => screen.getByTestId("player-local").querySelector("video") as HTMLVideoElement;
+    return { ...result, current, swapTo: (id: string) => result.rerender(view({ id, src: `/${id}.mp4` })) };
+  }
+
+  it("reports the failure instead of going back to another quality, and the next source takes over the position and play state", () => {
+    const onSourceError = vi.fn();
+    const { current, swapTo } = mount(onSourceError);
+    const first = current();
+    const { play } = playable(first);
+    void play;
+    first.currentTime = 42;
+    fireEvent.play(first);
+    fireEvent.error(first);
+    expect(onSourceError).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("player-notice")).toBeNull();
+    swapTo("p2");
+    const second = current();
+    expect(second).not.toBe(first);
+    // A swapped-in file never autoplays: the restore decides.
+    expect(second.autoplay).toBe(false);
+    const started = playable(second);
+    fireEvent.loadedMetadata(second);
+    expect(second.currentTime).toBe(42);
+    expect(started.play).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a paused file paused, and keeps the carried state when the next source fails too", () => {
+    const onSourceError = vi.fn();
+    const { current, swapTo } = mount(onSourceError);
+    const first = current();
+    playable(first);
+    fireEvent.play(first);
+    first.currentTime = 30;
+    fireEvent.pause(first);
+    fireEvent.error(first);
+    swapTo("p2");
+    // Fails before loading: the state of the first file still waits for the next one.
+    fireEvent.error(current());
+    expect(onSourceError).toHaveBeenCalledTimes(2);
+    swapTo("p3");
+    const third = current();
+    const started = playable(third);
+    fireEvent.loadedMetadata(third);
+    expect(third.currentTime).toBe(30);
+    expect(started.play).not.toHaveBeenCalled();
+  });
+
+  it("means to play a file that failed before it started, when it was set to autoplay", () => {
+    const { current, swapTo } = mount(vi.fn());
+    fireEvent.error(current());
+    swapTo("p2");
+    const second = current();
+    const started = playable(second);
+    fireEvent.loadedMetadata(second);
+    expect(started.play).toHaveBeenCalledTimes(1);
   });
 });

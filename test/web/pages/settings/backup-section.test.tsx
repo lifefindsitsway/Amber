@@ -71,13 +71,99 @@ function render(routes: Parameters<typeof mockApi>[0], controller = new UpdateCo
 const FRESH = { "GET /api/backup/restore-readiness": { body: { fresh: true, nonEmpty: [], willReplace: ["appearance", "task_concurrency"] } } };
 
 describe("BackupSection", () => {
-  it("keeps backups to the desktop client; content packs are offered in both modes", async () => {
+  const titles = () => screen.getAllByRole("heading", { level: 2 }).map((heading) => heading.textContent);
+
+  it("shows the same three cards in the same order in both run modes", async () => {
+    render({ ...FRESH, "POST /api/backup/estimate": { body: ESTIMATE }, "GET /api/content-packs/active": { body: {} } });
+    expect(await screen.findByTestId("restore-pick")).toBeTruthy();
+    await screen.findByRole("button", { name: "导入内容包" });
+    expect(titles()).toEqual(["导出备份", "从备份恢复", "内容包"]);
+    expect(screen.queryByTestId("restore-server-steps")).toBeNull();
+  });
+
+  it("on a server, exports for download and explains the offline restore without a file chooser", async () => {
     fakeShell.desktop = false;
-    render({ "GET /api/content-packs/active": { body: {} } });
-    expect(await screen.findByRole("button", { name: "导入内容包" })).toBeTruthy();
-    expect(screen.getByText("内容包")).toBeTruthy();
-    expect(screen.queryByText("导出备份")).toBeNull();
-    expect(screen.queryByText("从备份恢复")).toBeNull();
+    const { calls } = render({
+      "GET /api/version": { body: { version: "0.1.0", mode: "server" } },
+      "POST /api/backup/estimate": { body: ESTIMATE },
+      "GET /api/content-packs/active": { body: {} },
+    });
+    await screen.findByTestId("restore-server-steps");
+    await screen.findByRole("button", { name: "导入内容包" });
+    expect(titles()).toEqual(["导出备份", "从备份恢复", "内容包"]);
+    expect(screen.getByTestId("backup-include-originals").closest("label")?.textContent).toContain("包含上传的原始音视频");
+    const estimate = await screen.findByTestId("backup-estimate");
+    await waitFor(() => expect(estimate.textContent).toContain("上传的原始音视频 2 个，4.0 KB"));
+    expect(screen.getByTestId("backup-notice").textContent).toContain("未加密");
+
+    const steps = screen.getByTestId("restore-server-steps");
+    expect(within(steps).getAllByRole("listitem")).toHaveLength(5);
+    expect(screen.getByTestId("restore-server-apply").textContent).toBe("node dist/server/server.js restore apply --mode server --archive <备份文件> --data-dir <新数据目录>");
+    expect(screen.getByTestId("restore-server-reset-password").textContent).toBe("node dist/server/server.js reset-password --data-dir <新数据目录>");
+    expect(screen.getByTestId("restore-server-start").textContent).toBe("AMBER_DATA_DIR=<新数据目录>");
+    expect(screen.getByText(/停止服务后进行/u).textContent).toContain("内容包");
+    expect(screen.queryByTestId("restore-pick")).toBeNull();
+    expect(calls.some((call: RecordedCall) => call.path === "/api/backup/restore-readiness")).toBe(false);
+  });
+});
+
+describe("export on a server", () => {
+  beforeEach(() => {
+    fakeShell.desktop = false;
+  });
+
+  function renderServer(jobAnswer: () => { body: BackupExportJobDto }) {
+    return render({
+      "GET /api/version": { body: { version: "0.1.0", mode: "server" } },
+      "GET /api/content-packs/active": { body: {} },
+      "POST /api/backup/estimate": { body: ESTIMATE },
+      "POST /api/backup/exports": { status: 202, body: { jobId: "job-1", preferencesDropped: [] } },
+      "GET /api/backup/exports/job-1": jobAnswer,
+    });
+  }
+
+  it("starts without a save dialog or grant, shows progress, and offers the finished archive as a download", async () => {
+    localStorage.setItem("amber.player.volume", "0.5");
+    let polls = 0;
+    const expiresAt = Date.now() + 3_600_000;
+    const { calls } = renderServer(() => {
+      polls += 1;
+      return {
+        body:
+          polls === 1
+            ? job({})
+            : job({
+                status: "succeeded",
+                phase: "finalize",
+                result: { sizeBytes: 7168, originals: 2, cache: 0, preferencesDropped: [], fileName: "Amber-20261210-101500.amberbackup", downloadPath: "/api/backup/exports/job-1/file", expiresAt },
+              }),
+      };
+    });
+    await screen.findByTestId("backup-estimate");
+    await waitFor(() => expect((screen.getByTestId("backup-export-start") as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByTestId("backup-export-start"));
+    const post = await waitFor(() => {
+      const found = calls.find((call: RecordedCall) => call.method === "POST" && call.path === "/api/backup/exports");
+      expect(found).toBeDefined();
+      return found as RecordedCall;
+    });
+    expect(fakeShell.pickBackupDestination).not.toHaveBeenCalled();
+    expect(post.body).toEqual({ includeOriginals: true, includeCache: false, excludeOriginals: [], uiPreferences: { "amber.player.volume": "0.5" } });
+    expect((await screen.findByTestId("backup-export-job")).textContent).toContain("复制上传的原始音视频");
+    const link = (await screen.findByTestId("backup-download")) as HTMLAnchorElement;
+    expect(link.getAttribute("href")).toContain("/api/backup/exports/job-1/file");
+    expect(link.getAttribute("download")).toBe("Amber-20261210-101500.amberbackup");
+    expect(link.textContent).toContain("下载");
+    expect(screen.getByTestId("backup-export-job").textContent).toContain("包含上传的原始音视频 2 个");
+  });
+
+  it("says the archive is gone once it was downloaded or expired", async () => {
+    renderServer(() => ({ body: job({ status: "succeeded", phase: "finalize", result: { sizeBytes: 7168, originals: 2, cache: 0, preferencesDropped: [], fileName: "Amber-x.amberbackup" } }) }));
+    await screen.findByTestId("backup-estimate");
+    await waitFor(() => expect((screen.getByTestId("backup-export-start") as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByTestId("backup-export-start"));
+    expect((await screen.findByTestId("backup-download-gone")).textContent).toContain("重新导出");
+    expect(screen.queryByTestId("backup-download")).toBeNull();
   });
 });
 
@@ -252,6 +338,17 @@ describe("restore", () => {
     expect(box.textContent).toContain("模型与服务配置：AI 模型配置");
     expect(box.textContent).toContain("其他：自定义视频缓存位置");
     expect((screen.getByTestId("restore-pick") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("says a server's backup restores only to a server and offers nothing to start", async () => {
+    fakeShell.inspectBackup.mockResolvedValue({ archive: pickedFile("D:\\server.amberbackup", "restore_archive"), report: { ok: true, header: { ...HEADER, mode: "server" } } });
+    render({ ...FRESH, "POST /api/backup/estimate": { body: ESTIMATE } });
+    await waitFor(() => expect((screen.getByTestId("restore-pick") as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByTestId("restore-pick"));
+    expect((await screen.findByTestId("restore-other-mode")).textContent).toContain("只能恢复到服务端");
+    expect(screen.queryByTestId("restore-summary")).toBeNull();
+    expect(screen.queryByTestId("restore-start")).toBeNull();
+    expect(fakeShell.restoreBackup).not.toHaveBeenCalled();
   });
 
   it("inspects, asks for the originals folder, confirms, restores and applies the whitelisted preferences", async () => {

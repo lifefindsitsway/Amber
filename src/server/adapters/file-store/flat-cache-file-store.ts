@@ -3,8 +3,9 @@ import { mkdir, readdir, rm, stat, statfs } from "node:fs/promises";
 import { join } from "node:path";
 import { CACHE_DIR_NAME } from "../../../shared/app-identity.ts";
 import { isValidCacheFileName } from "../../../shared/cache-file-name.ts";
-import type { AtomicWriteSource, FileStore, StoredFile, WriteAtomicOptions } from "../../ports/file-store.ts";
+import type { AtomicWriteSource, FileStore, OpenedFile, StoredFile, WriteAtomicOptions } from "../../ports/file-store.ts";
 import { hashFile, isNotFound, PARTIAL_SUFFIX, writeAtomically } from "./atomic-write.ts";
+import { openForRead } from "./open-file.ts";
 
 const PREFIX = `${CACHE_DIR_NAME}/`;
 
@@ -66,6 +67,10 @@ export class FlatCacheFileStore implements FileStore {
       }
       throw error;
     }
+  }
+
+  open(ref: string): Promise<OpenedFile | null> {
+    return openForRead(this.pathOf(ref));
   }
 
   async digest(ref: string): Promise<string | null> {

@@ -172,7 +172,7 @@ describe("filterUiPreferences", () => {
 });
 
 describe("backupHeaderSchema", () => {
-  it("rejects a newer format version, another mode and unsafe archive paths", () => {
+  it("accepts both run modes and rejects a newer format version, an unknown mode and unsafe archive paths", () => {
     const header = {
       formatVersion: 1,
       mode: "local",
@@ -190,7 +190,8 @@ describe("backupHeaderSchema", () => {
     };
     expect(backupHeaderSchema.safeParse(header).success).toBe(true);
     expect(backupHeaderSchema.safeParse({ ...header, formatVersion: 2 }).success).toBe(false);
-    expect(backupHeaderSchema.safeParse({ ...header, mode: "server" }).success).toBe(false);
+    expect(backupHeaderSchema.safeParse({ ...header, mode: "server" }).success).toBe(true);
+    expect(backupHeaderSchema.safeParse({ ...header, mode: "cloud" }).success).toBe(false);
     expect(
       backupHeaderSchema.safeParse({ ...header, originals: [{ ...header.originals[0], archivePath: "originals/../../x" }] }).success,
     ).toBe(false);

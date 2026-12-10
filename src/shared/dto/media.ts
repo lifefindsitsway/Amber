@@ -179,3 +179,20 @@ export type BurnOutputDto = z.infer<typeof burnOutputDtoSchema>;
 /** Oldest first. */
 export const burnOutputListDtoSchema = z.array(burnOutputDtoSchema);
 export type BurnOutputListDto = z.infer<typeof burnOutputListDtoSchema>;
+
+/**
+ * `POST /api/contents/:id/stream-session`: opens a play session of a relayed online stream.
+ * The session pins one resolved media file: `url` is the same-origin address the player loads
+ * (it carries the session id and, in the desktop client, a one-off ticket), `playId` names the
+ * session, `height` is the picture height of the chosen stream and `totalBytes` its fixed size.
+ * When the session lapses (link expired, file changed) the player opens a new one.
+ */
+export const streamSessionResponseSchema = z
+  .object({
+    url: z.string().min(1),
+    playId: idSchema,
+    height: z.number().int().positive(),
+    totalBytes: z.number().int().positive(),
+  })
+  .strict();
+export type StreamSessionResponse = z.infer<typeof streamSessionResponseSchema>;

@@ -113,6 +113,14 @@ export const LOGIN_RATE_PER_MIN = 5;
 export const SESSION_SLIDING_DAYS = 30;
 /** Minimum password length. */
 export const PASSWORD_MIN_LEN = 12;
+/** Absolute session lifetime from sign-in, in days: renewals never extend a session past it. */
+export const SESSION_ABSOLUTE_MAX_DAYS = 90;
+/** Password hashes or verifications running at once; each one is CPU and memory heavy. */
+export const PASSWORD_HASH_CONCURRENCY = 2;
+/** Password hashes or verifications waiting for a slot; more are refused with a retry hint. */
+export const PASSWORD_HASH_QUEUE_MAX = 8;
+/** Login rate-limit records kept at once; when full and none have expired, new sources are refused. */
+export const LOGIN_BUCKETS_MAX = 4096;
 /** Lifetime of the one-time server setup token, in minutes. */
 export const SETUP_TOKEN_TTL_MIN = 30;
 
@@ -461,8 +469,6 @@ export const SSE_RECONNECT_MAX_MS = 30000;
 
 /** Throttle of `Session.lastSeenAt` writes, in minutes. */
 export const SESSION_TOUCH_INTERVAL_MIN = 5;
-/** Upper bound on waiting for a user's Tasks and chat answers to stop before the account is deleted. */
-export const USER_DELETE_DRAIN_TIMEOUT_MS = 10000;
 /** Length cap of one note's comment, in characters. */
 export const NOTE_COMMENT_MAX_CHARS = 2000;
 /** Most sentences one note may span. */
@@ -508,6 +514,24 @@ export const CACHE_DOWNLOAD_PEAK_FACTOR = 2;
 export const CACHE_UNKNOWN_SIZE_RESERVE_GB = 2;
 /** How often a running cache download re-reads the free space of both volumes. */
 export const CACHE_DISK_CHECK_INTERVAL_MS = 5000;
+/** A streamed upload that receives nothing for this long is stopped and its partial file removed. */
+export const UPLOAD_STALL_TIMEOUT_MS = 60000;
+/** Highest video tier an online (relayed) stream may play; higher ones are left for caching. */
+export const ONLINE_STREAM_MAX_HEIGHT = 1080;
+/** Longest wait for resolving and probing a relayed stream when its play session is created. */
+export const STREAM_RESOLVE_TIMEOUT_MS = 20000;
+/** A relayed-stream play session with no request for this long is dropped. */
+export const STREAM_SESSION_IDLE_MS = 1800000;
+/** Longest life of one relayed-stream play session; the player then opens a new one. */
+export const STREAM_SESSION_MAX_MS = 43200000;
+/** Relayed-stream play sessions kept at once on this instance. */
+export const STREAM_SESSIONS_MAX = 32;
+/** Upstream connections of relayed streams open at once on this instance, resolving included. */
+export const STREAM_CONNECTIONS_MAX = 8;
+/** Upstream connections one relayed-stream play session may hold at once. */
+export const STREAM_PLAY_CONNECTIONS_MAX = 4;
+/** A relayed-stream response whose reader takes nothing for this long is closed. */
+export const STREAM_IDLE_CLOSE_MS = 120000;
 /** Lifetime of a local file grant issued by the desktop shell. */
 export const FILE_GRANT_TTL_MS = 300000;
 /**
@@ -568,6 +592,8 @@ export const UPDATE_DOWNLOAD_RETRY_MAX = 5;
 export const UPDATE_DOWNLOAD_RETRY_BASE_MS = 1000;
 /** Poll interval of a running backup export's progress. */
 export const BACKUP_PROGRESS_POLL_MS = 1000;
+/** How long a backup the server wrote waits to be downloaded before it is deleted. */
+export const BACKUP_EXPORT_TTL_MS = 3600000;
 /** Size cap of one UI preference value carried in a backup. */
 export const BACKUP_UI_PREFERENCE_MAX_BYTES = 4096;
 /** Size cap of all UI preferences carried in a backup together (1 MiB). */

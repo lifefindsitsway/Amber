@@ -330,13 +330,12 @@ function CapacityLine(props: { onNavigate: () => void }) {
   const admin = mode === "local" || (mode === "server" && serverAdmin);
   const settings = useInstanceSettings(admin);
   if (!admin || settings.data === undefined) return null;
-  const target = mode === "local" ? "/settings/storage#concurrency" : "/admin/instance#concurrency";
   return (
     <InlineNote
       testId="task-capacity"
       className="border-b border-line px-4 py-2"
       action={
-        <Link to={target} onClick={props.onNavigate} className={TEXT_ACTION_CLASS}>
+        <Link to="/settings/storage#concurrency" onClick={props.onNavigate} className={TEXT_ACTION_CLASS}>
           {t("shell.tasks.adjust")}
         </Link>
       }

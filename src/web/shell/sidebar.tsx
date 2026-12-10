@@ -13,7 +13,7 @@ import { languageNames } from "../../shared/i18n/zh-CN/languages.ts";
 import { ApiError } from "../api/client.ts";
 import { useApi } from "../api/context.tsx";
 import { queryKeys, useCollections, useContents, usePatchSettings, useSettings, useMe, useUnfinishedTasks, useVersion } from "../api/queries.ts";
-import { useIsServerAdmin, useLogout } from "../auth/auth-gate.tsx";
+import { useLogout } from "../auth/auth-gate.tsx";
 import { useCollectionActions } from "../components/collection/use-collection-actions.tsx";
 import { ContentRowMenu } from "../components/content-row-menu.tsx";
 import { actionTarget, useContentActions } from "../components/use-content-actions.tsx";
@@ -497,12 +497,12 @@ function AccountMenu(props: { collapsed: boolean }) {
   const settings = useSettings();
   const patch = usePatchSettings();
   const logout = useLogout();
-  const admin = useIsServerAdmin();
   const [about, setAbout] = useState(false);
   const server = me.data?.mode === "server";
-  // The authentication boundary loaded `me` before the shell mounted. The desktop client has
-  // no users to show, so its card is the settings entry.
-  const name = server ? (me.data?.displayName ?? me.data?.username ?? "") : t("shell.sidebar.localSettings");
+  // The card is the settings entry in both run modes; the server names its signed-in account
+  // at the top of the menu instead. The authentication boundary loaded `me` before the shell mounted.
+  const name = t("shell.sidebar.localSettings");
+  const account = server ? (me.data?.displayName ?? me.data?.username ?? "") : undefined;
   const item = "flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-sm outline-none data-[highlighted]:bg-sunken";
   const label = "px-2 pt-1.5 pb-1 text-xs text-muted";
   const menu = "z-50 rounded-md border border-line bg-surface p-1 shadow-lg";
@@ -517,12 +517,21 @@ function AccountMenu(props: { collapsed: boolean }) {
             className={`${rowClass(false)} ${props.collapsed ? "justify-center" : ""}`}
             {...(props.collapsed ? { "aria-label": name } : {})}
           >
-            {server ? <UserRound size={16} aria-hidden="true" /> : <Settings size={16} aria-hidden="true" />}
+            <Settings size={16} aria-hidden="true" />
             {props.collapsed ? null : <span className="truncate">{name}</span>}
           </DropdownMenu.Trigger>
         </CollapsedTip>
         <DropdownMenu.Portal>
           <DropdownMenu.Content side="top" align="start" sideOffset={6} className={`${menu} min-w-52`}>
+            {account === undefined ? null : (
+              <>
+                <DropdownMenu.Label className="flex items-center gap-2 px-2 py-1.5 text-sm text-muted" data-testid="account-name">
+                  <UserRound size={14} className="shrink-0" aria-hidden="true" />
+                  <span className="truncate">{account}</span>
+                </DropdownMenu.Label>
+                <DropdownMenu.Separator className="my-1 h-px bg-line" />
+              </>
+            )}
             <DropdownMenu.Item className={item} onSelect={() => void navigate("/settings/models")}>
               {t("common.nav.settings")}
             </DropdownMenu.Item>
@@ -568,11 +577,6 @@ function AccountMenu(props: { collapsed: boolean }) {
             {server ? (
               <DropdownMenu.Item className={item} onSelect={() => void navigate("/account/password")}>
                 {t("shell.sidebar.changePassword")}
-              </DropdownMenu.Item>
-            ) : null}
-            {admin ? (
-              <DropdownMenu.Item className={item} onSelect={() => void navigate("/admin")}>
-                {t("shell.sidebar.admin")}
               </DropdownMenu.Item>
             ) : null}
             <DropdownMenu.Separator className="my-1 h-px bg-line" />

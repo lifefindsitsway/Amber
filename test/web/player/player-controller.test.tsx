@@ -31,6 +31,43 @@ describe("PlayerController", () => {
     expect(controller.capabilities).toEqual(CAPABILITIES.none);
   });
 
+  it("lets a stand-in take the user's seeks and plays as requests to load the player, leaving every position for that player", () => {
+    const controller = new PlayerController();
+    controller.offerResume(90_000);
+    controller.request(30_000, "carry");
+    const standby = { seek: vi.fn(), play: vi.fn(), pause: vi.fn() };
+    const detach = controller.attach({ capabilities: CAPABILITIES.stream, standby: true, ...standby });
+    // Attaching applies nothing, so opening a page loads nothing.
+    expect(standby.seek).not.toHaveBeenCalled();
+    expect(controller.capabilities).toEqual(CAPABILITIES.stream);
+    expect(controller.rangePlayback).toBe("play");
+    controller.request(40_000, "carry");
+    expect(standby.seek).not.toHaveBeenCalled();
+    controller.seek(75_000);
+    expect(standby.seek).toHaveBeenCalledWith(75_000);
+    controller.playRange(20_000, 25_000);
+    expect(standby.seek).toHaveBeenLastCalledWith(20_000);
+    expect(standby.play).toHaveBeenCalledTimes(1);
+    expect(controller.playingRange()).toMatchObject({ startMs: 20_000, endMs: 25_000 });
+    detach();
+    // The real player takes the last position the user chose.
+    const seek = vi.fn();
+    controller.attach({ capabilities: CAPABILITIES.stream, seek });
+    expect(seek.mock.calls).toEqual([[20_000]]);
+    expect(controller.resumeNotice).toBeUndefined();
+  });
+
+  it("keeps the remembered position waiting behind a stand-in for the player it loads", () => {
+    const controller = new PlayerController();
+    controller.offerResume(90_000);
+    const detach = controller.attach({ capabilities: CAPABILITIES.stream, standby: true, seek: vi.fn(), play: vi.fn() });
+    detach();
+    const seek = vi.fn();
+    controller.attach({ capabilities: CAPABILITIES.stream, seek });
+    expect(seek).toHaveBeenCalledWith(90_000);
+    expect(controller.resumeNotice).toBe(90_000);
+  });
+
   it("is a no-op for a seek no player can perform, and does not keep it for the next one", () => {
     const controller = new PlayerController();
     controller.attach({ capabilities: CAPABILITIES.none, seek: vi.fn() });

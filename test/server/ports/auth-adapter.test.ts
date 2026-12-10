@@ -59,7 +59,7 @@ const subjects: Record<string, () => Subject> = {
     h.repository.withTransaction((scope) => {
       scope.users.insert({ id: "alice", role: "user", status: "active", createdAt: 1 });
       scope.users.putCredential({ userId: "alice", username: "alice", passwordHash: "<argon2id>", mustChangePassword: true });
-      scope.sessions.insert({ sessionIdHash: hashSessionId(sessionId), userId: "alice", createdAt: 1, lastSeenAt: Date.now(), expiresAt: Date.now() + 60_000 });
+      scope.sessions.insert({ sessionIdHash: hashSessionId(sessionId), userId: "alice", createdAt: Date.now(), lastSeenAt: Date.now(), expiresAt: Date.now() + 60_000 });
     });
     return {
       adapter: new ServerAuthAdapter({ repository: h.repository, revocations }),

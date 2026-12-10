@@ -5,7 +5,12 @@ import { TaskEventBus } from "../../../../src/server/pipeline/events.ts";
 import { transact } from "../../../../src/server/pipeline/publish.ts";
 import { createTask } from "../../../../src/server/pipeline/task-state.ts";
 import { maintenanceDtoSchema, systemActivityDtoSchema } from "../../../../src/shared/dto/backup.ts";
-import { authMeDtoSchema, versionDtoSchema } from "../../../../src/shared/dto/system.ts";
+import { HttpUpdateFeed } from "../../../../src/server/adapters/update-feed/index.ts";
+import { registerUpdateCheckRoute } from "../../../../src/server/api/routes/system.ts";
+import { UpdateCheckService } from "../../../../src/server/application/update-check.ts";
+import { OutboundHttpError } from "../../../../src/server/ports/outbound-http.ts";
+import { authMeDtoSchema, updateCheckDtoSchema, versionDtoSchema } from "../../../../src/shared/dto/system.ts";
+import { ScriptedHttp, type HttpHandler } from "../../../fixtures/platform/scripted-io.ts";
 import { composeLocalStack, type ComposedLocalStack } from "../../../fixtures/server/composed-local-stack.ts";
 import { composeServerStack } from "../../../fixtures/server/composed-stack.ts";
 import { BOB_TOKEN, createHarness, LOCAL_TOKEN, type Harness } from "../../../fixtures/pipeline/harness.ts";
@@ -127,5 +132,69 @@ describe("maintenance before an update install (local composition)", () => {
     } finally {
       await created.close();
     }
+  });
+});
+
+describe("GET /api/system/update-check [server]", () => {
+  const MANIFEST = {
+    version: "0.9.3",
+    notes: "新增\n- <b>服务端</b>备份",
+    pub_date: "2026-12-10T08:00:00Z",
+    platforms: { "windows-x86_64": { signature: "placeholder-signature", url: "https://github.com/example/releases/download/v0.9.3/setup.exe" } },
+  };
+
+  /** A server app whose update feed answers from `handler`; nothing leaves the machine. */
+  async function setup(handler: HttpHandler, version = "0.9.2") {
+    const h = createHarness();
+    open.push(h);
+    const http = new ScriptedHttp(handler);
+    const updateCheck = new UpdateCheckService({ feed: new HttpUpdateFeed({ http, timeoutMs: 50 }), version });
+    const { app } = await h.app({ mode: "server", extraRoutes: (instance) => registerUpdateCheckRoute(instance, { updateCheck }) });
+    const check = (token = LOCAL_TOKEN) => app.inject({ method: "GET", url: "/api/system/update-check", headers: { authorization: `Bearer ${token}` } });
+    return { http, check };
+  }
+
+  it("answers the newer release with version, date and notes only", async () => {
+    const { check } = await setup(() => ({ body: MANIFEST }));
+    const response = await check();
+    expect(response.statusCode).toBe(200);
+    expect(updateCheckDtoSchema.parse(response.json())).toEqual({
+      currentVersion: "0.9.2",
+      latest: { version: "0.9.3", pubDate: Date.parse("2026-12-10T08:00:00Z"), notes: "新增\n- <b>服务端</b>备份" },
+    });
+    expect(response.body).not.toMatch(/signature|setup\.exe|https?:/u);
+  });
+
+  it("answers without a release when already up to date", async () => {
+    const { check } = await setup(() => ({ body: MANIFEST }), "0.9.3");
+    const response = await check();
+    expect([response.statusCode, response.json()]).toEqual([200, { currentVersion: "0.9.3" }]);
+  });
+
+  it.each([
+    ["a malformed manifest", () => ({ body: { version: "latest" } })],
+    ["an error status", () => ({ status: 503, body: "unavailable" })],
+    ["a network failure", () => new OutboundHttpError("before_send", "network")],
+  ] as const)("answers source_unreachable to %s", async (_name, handler) => {
+    const { check } = await setup(handler);
+    const response = await check();
+    expect([response.statusCode, response.json().error.class]).toEqual([422, "source_unreachable"]);
+  });
+
+  it("answers source_unreachable when the feed does not answer in time", async () => {
+    const { check } = await setup(
+      (request) =>
+        new Promise((resolve) => {
+          request.signal.addEventListener("abort", () => resolve(new OutboundHttpError("before_send", "aborted")), { once: true });
+        }),
+    );
+    expect((await check()).json().error.class).toBe("source_unreachable");
+  });
+
+  it("refuses a non-administrator with 403 before reading the feed", async () => {
+    const { check, http } = await setup(() => ({ body: MANIFEST }));
+    const response = await check(BOB_TOKEN);
+    expect([response.statusCode, response.json().error.class]).toEqual([403, "forbidden"]);
+    expect(http.requests).toEqual([]);
   });
 });

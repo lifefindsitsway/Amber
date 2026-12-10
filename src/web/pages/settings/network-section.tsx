@@ -7,25 +7,27 @@ import { Button } from "../../ui/button.tsx";
 import { Loading } from "../../ui/feedback.tsx";
 import { FieldHint } from "../../ui/notice.tsx";
 import { TextArea } from "../../ui/text-field.tsx";
-import { RequestError, SettingsBlock } from "../settings/settings-ui.tsx";
-import { adminKeys } from "./admin-data.ts";
+import { RequestError, SettingsBlock } from "./settings-ui.tsx";
+
+const allowlistKey = ["admin", "network-allowlist"] as const;
 
 /**
- * `/admin/network`: the outbound allowlist of exact origins. The whole list
- * is replaced on save; the server normalizes entries and rejects wildcards, CIDRs and paths.
+ * `/settings/network` (server mode only): the outbound allowlist of exact origins. The whole
+ * list is replaced on save; the server normalizes entries and rejects wildcards, CIDRs and paths.
+ * The desktop client has no private-network block and therefore no such list.
  */
 export function NetworkSection() {
   const { t } = useTranslation();
   const client = useApi();
   const queryClient = useQueryClient();
-  const allowlist = useQuery({ queryKey: adminKeys.allowlist, queryFn: () => client.get("/api/admin/network-allowlist", networkAllowlistDtoSchema) });
+  const allowlist = useQuery({ queryKey: allowlistKey, queryFn: () => client.get("/api/admin/network-allowlist", networkAllowlistDtoSchema) });
   const [draft, setDraft] = useState<string | undefined>(undefined);
   const [saved, setSaved] = useState<number | undefined>(undefined);
   const text = draft ?? allowlist.data?.origins.join("\n") ?? "";
   const save = useMutation({
     mutationFn: (origins: string[]) => client.put("/api/admin/network-allowlist", networkAllowlistDtoSchema, { body: { origins } }),
     onSuccess: (next) => {
-      queryClient.setQueryData(adminKeys.allowlist, next);
+      queryClient.setQueryData(allowlistKey, next);
       setDraft(undefined);
       setSaved(next.origins.length);
     },

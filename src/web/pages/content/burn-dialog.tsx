@@ -1,4 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { Download, Save } from "lucide-react";
 import { useCallback, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { MediaAssetDto, TranscriptRevisionDto } from "../../../shared/dto/content.ts";
@@ -20,7 +21,7 @@ import { queryKeys, useMe } from "../../api/queries.ts";
 import { ErrorView } from "../../components/error-view.tsx";
 import { burnFileName, burnOutputsKey, fetchBurnOutputs, saveBurnProduct } from "../../desktop/burn-outputs.ts";
 import { upgradeTrackPref, useSubtitlePrefs, type SubtitleTrackPref } from "../../player/subtitle-prefs.ts";
-import { Button } from "../../ui/button.tsx";
+import { Button, buttonClass } from "../../ui/button.tsx";
 import { Radio } from "../../ui/checkbox.tsx";
 import { Modal } from "../../ui/modal.tsx";
 import { NativeSelect } from "../../ui/native-select.tsx";
@@ -29,7 +30,7 @@ import { appErrorOf } from "../../components/confirm-dialog.tsx";
 import { useContentPage } from "./content-context.tsx";
 import { contentKeys, pickTranslation, translationCurrents, useTranslations, visibleRevisions, type TranslationCurrents } from "./content-data.ts";
 import { useAutoDismiss } from "../../use-auto-dismiss.ts";
-import { cacheHeight, compareCacheQuality, qualityLabel } from "../../player/media-url.ts";
+import { cacheHeight, compareCacheQuality, mediaDownloadUrl, qualityLabel } from "../../player/media-url.ts";
 import { revisionLabel } from "./labels.ts";
 import { TrackedTask } from "./tracked-task.tsx";
 
@@ -196,8 +197,9 @@ export function unsupportedStreams(error: unknown): string[] | undefined {
 }
 
 /**
- * 「导出字幕视频」 dialog of the subtitles tab (desktop client). `playingAssetId` is the video
- * cache the local player shows, which the source video starts from.
+ * 「导出字幕视频」 dialog of the subtitles tab (the desktop client and the server mode).
+ * `playingAssetId` is the video cache the local player shows, which the source video starts
+ * from. The server mode keeps the product for the browser to download, so its hint says so.
  */
 export function BurnDialog(props: {
   contentId: string;
@@ -276,7 +278,7 @@ export function BurnDialog(props: {
         props.onOpenChange(open);
       }}
       title={t("contentView.burn.title")}
-      description={t("contentView.burn.hint")}
+      description={client.mode === "server" ? t("contentView.burn.hintServer") : t("contentView.burn.hint")}
       footer={
         <>
           <Button onClick={() => props.onOpenChange(false)}>{t("common.action.cancel")}</Button>
@@ -350,7 +352,7 @@ export function BurnDialog(props: {
         </fieldset>
         {source === undefined ? (
           <p className={NOTE_TEXT_CLASS} data-testid="burn-source-video">
-            {t("contentView.burn.noSourceVideo")}
+            {client.mode === "server" ? t("contentView.burn.noSourceVideoServer") : t("contentView.burn.noSourceVideo")}
           </p>
         ) : (
           <label className="flex flex-col gap-1">
@@ -489,12 +491,19 @@ export function BurnDialog(props: {
   );
 }
 
-type SaveState = { kind: "saving" } | { kind: "saved"; path: string } | { kind: "kept" } | { kind: "missing" } | { kind: "failed"; error: AppError };
+type SaveState =
+  | { kind: "saving" }
+  | { kind: "saved"; path: string }
+  | { kind: "kept" }
+  | { kind: "missing" }
+  | { kind: "ready"; assetId: string }
+  | { kind: "failed"; error: AppError };
 
 /**
  * Follows a burn Task and, once it succeeded, offers its product for saving right away:
  * the save dialog opens, a saved copy is removed from the data directory, a cancelled one
- * stays listed under Settings › Storage.
+ * stays listed under Settings › Storage. The server mode offers 「下载」 instead: the browser
+ * cannot tell whether a download finished, so the product stays listed until deleted there.
  */
 export function BurnTracker(props: { taskId: string; title: string; onClose: () => void }) {
   const { t } = useTranslation();
@@ -509,6 +518,10 @@ export function BurnTracker(props: { taskId: string; title: string; onClose: () 
         const output = (await fetchBurnOutputs(client)).find((item) => item.taskId === taskId);
         if (output === undefined) {
           setState({ kind: "missing" });
+          return;
+        }
+        if (client.mode === "server") {
+          setState({ kind: "ready", assetId: output.assetId });
           return;
         }
         const saved = await saveBurnProduct(client, output.assetId, burnFileName(title, output.mimeType));
@@ -534,7 +547,7 @@ export function BurnTracker(props: { taskId: string; title: string; onClose: () 
         </ErrorView>
       ) : (
         <Callout
-          tone={state.kind === "saved" ? "success" : state.kind === "missing" ? "warn" : "info"}
+          tone={state.kind === "saved" || state.kind === "ready" ? "success" : state.kind === "missing" ? "warn" : "info"}
           density="compact"
           announce="status"
           testId="burn-save-state"
@@ -542,19 +555,29 @@ export function BurnTracker(props: { taskId: string; title: string; onClose: () 
             ? {}
             : {
                 actions: (
-                  <Button size="sm" variant="ghost" onClick={props.onClose}>
-                    {t("common.action.close")}
-                  </Button>
+                  <>
+                    {state.kind === "ready" ? (
+                      <a className={buttonClass("secondary", "sm")} href={mediaDownloadUrl(state.assetId, client)} download data-testid="burn-download">
+                        <Download size={14} aria-hidden="true" />
+                        {t("contentView.toolbar.download")}
+                      </a>
+                    ) : null}
+                    <Button size="sm" variant="ghost" onClick={props.onClose}>
+                      {t("common.action.close")}
+                    </Button>
+                  </>
                 ),
               })}
         >
           {state.kind === "saving"
-            ? t("contentView.burn.saving")
+            ? t(client.mode === "server" ? "contentView.burn.finishing" : "contentView.burn.saving")
             : state.kind === "saved"
               ? t("contentView.burn.saved", { path: state.path })
               : state.kind === "kept"
                 ? t("contentView.burn.kept")
-                : t("contentView.burn.outputMissing")}
+                : state.kind === "ready"
+                  ? t("contentView.burn.readyServer")
+                  : t("contentView.burn.outputMissing")}
         </Callout>
       )}
     </div>

@@ -4,6 +4,7 @@ import { BilibiliAdapter } from "../../src/server/adapters/platform/bilibili/ind
 import { DouyinAdapter } from "../../src/server/adapters/platform/douyin/index.ts";
 import { XiaohongshuAdapter } from "../../src/server/adapters/platform/xiaohongshu/index.ts";
 import { YoutubeAdapter } from "../../src/server/adapters/platform/youtube/index.ts";
+import { mediaRelayOf } from "../../src/server/ports/media-relay.ts";
 import type { PlatformSourceAdapter } from "../../src/server/ports/platform-source.ts";
 import { PLATFORMS } from "../../src/shared/enums.ts";
 import { LOGIN_PLATFORMS, PLATFORM_CAPABILITIES } from "../../src/shared/platforms.ts";
@@ -28,6 +29,12 @@ describe("PLATFORM_CAPABILITIES", () => {
     expect(adapter.cookieDomains !== undefined && adapter.cookieDomains.length > 0).toBe(row.loginSupported);
     expect(adapter.precheck !== undefined).toBe(row.importCheck);
     expect(adapter.findRelatedCollection !== undefined).toBe(row.relatedCollection);
+    expect(mediaRelayOf(adapter) !== undefined).toBe(row.relayedStream);
+  });
+
+  it("relays online streams only for the platforms without an embeddable player", () => {
+    expect(PLATFORMS.filter((platform) => PLATFORM_CAPABILITIES[platform].relayedStream)).toEqual(["xiaohongshu", "douyin"]);
+    expect(PLATFORMS.filter((platform) => PLATFORM_CAPABILITIES[platform].relayedStream && PLATFORM_CAPABILITIES[platform].onlinePlayer)).toEqual([]);
   });
 
   it("gives related-collection discovery to bilibili and douyin only", () => {

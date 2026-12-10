@@ -45,10 +45,35 @@ describe("disk low-water mark", () => {
   });
 
   it("counts a planned output against free space", async () => {
-    const full = { ...settings, concurrencyPipeline: 1, uploadRetentionDefault: "keep" as const, updatedAt: 0 };
+    // A cap far above the write keeps this case about free space alone.
+    const full = { ...settings, maxDataGB: 1000, concurrencyPipeline: 1, uploadRetentionDefault: "keep" as const, updatedAt: 0 };
     const probe = { diskUsage: async () => ({ usedBytes: 1 * GB, freeBytes: 500 * GB, totalBytes: 1000 * GB }) };
     // 200 GB is the ratio mark of a 1000 GB volume: 300 GB may be written, a byte more may not.
     expect(await diskLowAfterWriting(probe, full, 300 * GB)).toBeUndefined();
     expect(await diskLowAfterWriting(probe, full, 300 * GB + 1)).toMatchObject({ class: "disk_low" });
+  });
+
+  it("counts a planned output against the data directory cap", async () => {
+    const full = { ...settings, maxDataGB: 30, concurrencyPipeline: 1, uploadRetentionDefault: "keep" as const, updatedAt: 0 };
+    // Plenty of free space; only the 30 GB cap of the data directory can stop the write.
+    const probe = { diskUsage: async () => ({ usedBytes: 20 * GB, freeBytes: 900 * GB, totalBytes: 1000 * GB }) };
+    expect(await diskLowAfterWriting(probe, full, 10 * GB)).toBeUndefined();
+    expect(await diskLowAfterWriting(probe, full, 10 * GB + 1)).toMatchObject({ class: "disk_low", retryDisposition: "never" });
+    expect(await diskLowAfterWriting(probe, full, 0)).toBeUndefined();
+  });
+
+  it("refuses a write when the data directory is already over its cap", async () => {
+    const full = { ...settings, concurrencyPipeline: 1, uploadRetentionDefault: "keep" as const, updatedAt: 0 };
+    const probe = { diskUsage: async () => ({ usedBytes: 30 * GB + 1, freeBytes: 900 * GB, totalBytes: 1000 * GB }) };
+    expect(await diskLowAfterWriting(probe, full, 0)).toMatchObject({ class: "disk_low" });
+  });
+
+  it("trips on whichever limit the planned output reaches first", async () => {
+    const full = { ...settings, concurrencyPipeline: 1, uploadRetentionDefault: "keep" as const, updatedAt: 0 };
+    // Free-space floor is 10 GB on a 20 GB volume (the ratio gives 4 GB): 5 GB more fits, a byte more does not,
+    // although the data directory stays far below its cap.
+    const probe = { diskUsage: async () => ({ usedBytes: 1 * GB, freeBytes: 15 * GB, totalBytes: 20 * GB }) };
+    expect(await diskLowAfterWriting(probe, full, 5 * GB)).toBeUndefined();
+    expect(await diskLowAfterWriting(probe, full, 5 * GB + 1)).toMatchObject({ class: "disk_low" });
   });
 });

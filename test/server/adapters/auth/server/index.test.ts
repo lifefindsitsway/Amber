@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { ServerAuthAdapter } from "../../../../../src/server/adapters/auth/server/index.ts";
 import { SessionRevocations } from "../../../../../src/server/application/session-revocations.ts";
 import { hashSessionId, newSessionId, SESSION_COOKIE } from "../../../../../src/server/domain/session.ts";
-import { SESSION_SLIDING_DAYS, SESSION_TOUCH_INTERVAL_MIN } from "../../../../../src/shared/defaults.ts";
+import { SESSION_ABSOLUTE_MAX_DAYS, SESSION_SLIDING_DAYS, SESSION_TOUCH_INTERVAL_MIN } from "../../../../../src/shared/defaults.ts";
 import { createHarness, type Harness } from "../../../../fixtures/pipeline/harness.ts";
 
 const open: Harness[] = [];
@@ -39,6 +39,22 @@ describe("ServerAuthAdapter", () => {
     clock.now = T0 + SESSION_TOUCH_INTERVAL_MIN * MINUTE;
     expect(adapter.authenticateWithSession(request)?.session).toEqual({ sessionIdHash: hash, renewedUntil: clock.now + SESSION_SLIDING_DAYS * DAY });
     expect(h.repository.withTransaction((scope) => scope.sessions.get(hash))?.lastSeenAt).toBe(clock.now);
+  });
+
+  it("never slides past SESSION_ABSOLUTE_MAX_DAYS after creation, and refuses the session from then on", () => {
+    const { h, clock, adapter, request, hash } = setup();
+    const deadline = T0 + SESSION_ABSOLUTE_MAX_DAYS * DAY;
+    // Stored with a later expiry, as a session kept sliding before the limit existed.
+    h.db.prepare("UPDATE session SET expires_at = ? WHERE session_id_hash = ?").run(deadline + SESSION_SLIDING_DAYS * DAY, hash);
+    clock.now = deadline - DAY;
+    expect(adapter.authenticateWithSession(request)?.session).toEqual({ sessionIdHash: hash, renewedUntil: deadline });
+    expect(h.repository.withTransaction((scope) => scope.sessions.get(hash))?.expiresAt).toBe(deadline);
+    h.db.prepare("UPDATE session SET expires_at = ? WHERE session_id_hash = ?").run(deadline + SESSION_SLIDING_DAYS * DAY, hash);
+    clock.now = deadline - 1;
+    expect(adapter.isSessionValid(hash)).toBe(true);
+    clock.now = deadline;
+    expect(adapter.authenticate(request)).toBeNull();
+    expect(adapter.isSessionValid(hash)).toBe(false);
   });
 
   it("refuses expired, revoked, in-process revoked and suspended-user sessions", () => {

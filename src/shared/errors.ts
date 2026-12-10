@@ -64,7 +64,6 @@ export const ERROR_CLASSES = [
   "invalid_request",
   "conflict",
   "rate_limited",
-  "storage_quota_exceeded",
   "internal",
   "cancelled",
   "interrupted",
@@ -122,7 +121,6 @@ export const ERROR_CLASS_DEFAULTS: Readonly<Record<ErrorClass, ErrorClassDefault
   invalid_request: { retryDisposition: "never" },
   conflict: { retryDisposition: "never" },
   rate_limited: { retryDisposition: "never" },
-  storage_quota_exceeded: { retryDisposition: "never" },
   internal: { retryDisposition: "never" },
   cancelled: { retryDisposition: null },
   // Interrupted work is re-queued by crash recovery rather than retried by disposition.
@@ -176,9 +174,7 @@ export const REFINED_ERROR_CODE_REGISTRY = {
   "conflict.subtitle_changed": {},
   // The cache check the request refers to has expired, is unknown or no longer matches the request.
   "conflict.cache_inspection_expired": {},
-  "conflict.last_admin": {},
-  "conflict.username_taken": {},
-  // Deleting a user while its Tasks still shut down.
+  // Work that must stop first (Tasks holding the cache) is still running.
   "conflict.tasks_still_running": {},
   // Deleting a Content, or one of its media files, while one of its Tasks is unfinished.
   "conflict.tasks_unfinished": {},
@@ -217,6 +213,8 @@ export const REFINED_ERROR_CODE_REGISTRY = {
   "conflict.backup_in_progress": {},
   // A restore target that is not a fresh installation; `nonEmpty` names what it already holds.
   "conflict.library_not_empty": { detailsKeys: ["nonEmpty"] },
+  // A backup made in the other run mode: client backups restore only to the client, server backups only to a server.
+  "invalid_request.backup_mode": { detailsKeys: ["backupMode"] },
   // The sidecar is in maintenance before an update install and refuses changes.
   "conflict.maintenance": {},
   // The start-up sweep and recovery have not finished yet.
@@ -376,6 +374,10 @@ export const REFINED_ERROR_CODE_REGISTRY = {
   "invalid_request.danmaku_unsupported": {},
   // The Content's danmaku was requested too recently; nothing was sent to the platform.
   "rate_limited.danmaku_cooldown": { detailsKeys: ["retryAfterMs"] },
+  // The platform offers no stream the built-in player can play online (H.264 with sound, within the online tier cap); caching still works.
+  "invalid_request.online_stream_unavailable": {},
+  // Online stream connections or play sessions are all in use; try again after `retryAfterMs`.
+  "rate_limited.stream_busy": { detailsKeys: ["retryAfterMs"] },
   // A content pack selection the server refuses; `reason` is a PackSelectionProblem.
   "invalid_request.pack_selection": { detailsKeys: ["reason", "contentId"] },
   // A content pack written in a newer format version than this build reads.

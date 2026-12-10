@@ -1,6 +1,6 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { CredentialsSection } from "../../../../src/web/pages/admin/credentials-section.tsx";
+import { CredentialsSection } from "../../../../src/web/pages/settings/credentials-section.tsx";
 import { fakeShell } from "../../../fixtures/web/desktop-bridge.ts";
 import { mockApi, renderApp } from "../../../fixtures/web/render.tsx";
 
@@ -56,5 +56,15 @@ describe("CredentialsSection", () => {
     await reset();
     expect(fakeShell.rotateMasterKey).not.toHaveBeenCalled();
     expect(fakeShell.clearBilibiliPlayerSession).not.toHaveBeenCalled();
+  });
+
+  it("resets in server mode only after confirmation", async () => {
+    const { calls } = mockApi({ "POST /api/admin/credentials/reset": { body: { credentialsResetAt: 1_790_000_000_000 } } });
+    renderApp(<CredentialsSection />, { mode: "server" });
+    fireEvent.click(await screen.findByRole("button", { name: "重置全部凭据" }));
+    expect(calls.some((call) => call.method === "POST")).toBe(false);
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "重置全部凭据" }));
+    expect(await screen.findByText(/已于 .* 重置全部凭据/)).toBeTruthy();
+    expect(calls.filter((call) => call.method === "POST").map((call) => call.path)).toEqual(["/api/admin/credentials/reset"]);
   });
 });

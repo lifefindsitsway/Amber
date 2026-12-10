@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { HmacFileGrantVerifier, signFileGrant } from "../../../src/server/adapters/file-grant/hmac-file-grant.ts";
@@ -141,7 +141,14 @@ interface Setup {
 let names = 0;
 
 function setup(
-  options: { storeFactory?: (dir: string, options?: { createDir?: boolean }) => FileStore; isWindows?: boolean; registry?: Pick<CacheRootsRegistry, "add" | "remove">; holds?: () => CacheHoldDto[] } = {},
+  options: {
+    storeFactory?: (dir: string, options?: { createDir?: boolean }) => FileStore;
+    isWindows?: boolean;
+    registry?: Pick<CacheRootsRegistry, "add" | "remove">;
+    holds?: () => CacheHoldDto[];
+    /** Server mode: folders typed by the admin, no shell grants. */
+    server?: boolean;
+  } = {},
 ): Setup {
   const s = createMediaStack();
   const key = randomBytes(32);
@@ -161,7 +168,7 @@ function setup(
     settings: s.h.settings,
     media: s.stores,
     gate: s.h.gate,
-    grants: new HmacFileGrantVerifier(key),
+    ...(options.server === true ? { serverFolders: true } : { grants: new HmacFileGrantVerifier(key) }),
     dataDir: s.h.dir,
     storeFactory: options.storeFactory ?? flat,
     fileDeleter: deleter,
@@ -754,6 +761,55 @@ describe("CacheRootService.change", () => {
     expect(onDisk(target, cache.storageRef)).toBe(true);
     expect(markerOf(target)).toBe(markerText(CACHE_ROOT_MARKER_MAGIC));
     expect(t.warnings).toContain("cache_roots_registry_failed");
+  });
+});
+
+describe("CacheRootService.change with a server folder", () => {
+  it("moves the cache into a media folder it creates inside the named folder, and reuses an Amber cache folder named itself", async () => {
+    const t = setup({ server: true });
+    const content = createLocalContent(t.s.h);
+    const cached = await t.addCache(content, "server video");
+    const folder = realpathSync(tempDataDir("amber-server-folder-"));
+    await t.service.change(LOCAL, { folder });
+    await t.service.whenIdle();
+    const target = join(folder, "media");
+    expect((await t.service.status(LOCAL)).path).toBe(target);
+    expect(statSync(target).mode & 0o777).toBe(0o700);
+    expect(onDisk(target, cached.storageRef)).toBe(true);
+    await t.service.change(LOCAL, { useDefault: true });
+    await t.service.whenIdle();
+    expect((await t.service.status(LOCAL)).isDefault).toBe(true);
+    // The emptied folder still carries Amber's marker once moved to again: naming it reuses it as is.
+    mkdirSync(target, { recursive: true });
+    writeFileSync(join(target, CACHE_ROOT_MARKER), markerText(CACHE_ROOT_MARKER_MAGIC));
+    await t.service.change(LOCAL, { folder: target });
+    await t.service.whenIdle();
+    expect((await t.service.status(LOCAL)).path).toBe(target);
+    expect(existsSync(join(target, "media"))).toBe(false);
+  });
+
+  it("refuses a relative path, a missing folder, a file and the data directory without creating anything", async () => {
+    const t = setup({ server: true });
+    expect(await refusalOf(t.service.change(LOCAL, { folder: "relative/dir" }))).toEqual(refused("invalid_path"));
+    expect(await refusalOf(t.service.change(LOCAL, { folder: join(tempDataDir("amber-missing-"), "nope") }))).toEqual(refused("not_found"));
+    const file = join(realpathSync(tempDataDir("amber-server-file-")), "a.txt");
+    writeFileSync(file, "x");
+    expect(await refusalOf(t.service.change(LOCAL, { folder: file }))).toEqual(refused("not_directory"));
+    mkdirSync(join(t.dataRoot, "backups"), { recursive: true });
+    expect(await refusalOf(t.service.change(LOCAL, { folder: join(t.dataRoot, "backups") }))).toEqual(refused("overlaps_data_dir"));
+    expect(existsSync(join(t.dataRoot, "backups", "media"))).toBe(false);
+    // The data directory itself means the default cache directory.
+    await t.service.change(LOCAL, { folder: t.dataRoot });
+    expect((await t.service.status(LOCAL)).isDefault).toBe(true);
+    // A shell-signed directory means nothing to the server.
+    expect(await refusalOf(t.service.change(LOCAL, { path: "/x/media", grant: t.grant("/x/media") }))).toEqual(refused("invalid_path"));
+  });
+
+  it("refuses a server folder in the desktop client", async () => {
+    const t = setup();
+    const folder = realpathSync(tempDataDir("amber-client-folder-"));
+    expect(await refusalOf(t.service.change(LOCAL, { folder }))).toEqual(refused("invalid_path"));
+    expect(existsSync(join(folder, "media"))).toBe(false);
   });
 });
 

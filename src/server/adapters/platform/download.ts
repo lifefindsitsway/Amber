@@ -1,13 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, open, rename, rm, type FileHandle } from "node:fs/promises";
-import { isIP } from "node:net";
 import { join } from "node:path";
-import { MAX_UPLOAD_GB, OUTBOUND_MAX_REDIRECTS, PLATFORM_DOWNLOAD_RESUME_MAX, PLATFORM_DOWNLOAD_STALL_TIMEOUT_MS } from "../../../shared/defaults.ts";
-import type { RefinedErrorCode } from "../../../shared/errors.ts";
+import { MAX_UPLOAD_GB, PLATFORM_DOWNLOAD_RESUME_MAX, PLATFORM_DOWNLOAD_STALL_TIMEOUT_MS } from "../../../shared/defaults.ts";
 import { BYTES_PER_GB, formatBytes } from "../../../shared/units.ts";
 import { AmberError, amberError, appError, isAmberError } from "../../domain/errors.ts";
 import { upstreamHttpStatus } from "../../ports/upstream-status.ts";
 import { OutboundHttpError, type OutboundHttpClient, type OutboundResponse } from "../../ports/outbound-http.ts";
+import { admitUrl, blocked, parseContentRange, strongEtag, walk } from "./media-request.ts";
 
 /** Which kind of body a download must be; an HTML error page or anything else is refused. */
 export type PlatformMediaKind = "video" | "audio" | "image";
@@ -84,10 +83,8 @@ const DEFAULT_ENVIRONMENT: PlatformDownloadEnvironment = {
   },
 };
 
-const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-/** Request headers that never go to a platform CDN, or never to another origin than the one named. */
+/** Request headers the caller may not set: never a cookie, and the downloader sets ranges itself. */
 const NEVER_SENT = new Set(["cookie", "range", "if-range"]);
-const CROSS_ORIGIN_DROPPED = new Set(["authorization", "proxy-authorization"]);
 const TEMPORARY_FILE = "media.part";
 
 /**
@@ -319,76 +316,9 @@ async function fetchOnce(
   }
 }
 
-/**
- * Sends one GET and follows its redirects by hand, every hop checked against the allowed
- * hosts before it is requested. Every request is `publicOnly` and `redirect: "manual"`.
- */
-async function walk(
-  http: OutboundHttpClient,
-  first: URL,
-  request: Pick<PlatformDownloadRequest, "allowedHosts" | "trustedHosts">,
-  headers: Record<string, string>,
-  signal: AbortSignal,
-): Promise<OutboundResponse> {
-  const { allowedHosts, trustedHosts } = request;
-  let url = first;
-  let hopHeaders = headers;
-  for (let redirects = 0; ; redirects++) {
-    const response = await http.request({ url: url.toString(), method: "GET", headers: hopHeaders, signal, redirect: "manual", publicOnly: true, trustedHosts });
-    const location = response.headers.get("location");
-    if (!REDIRECT_STATUSES.has(response.status) || location === undefined) {
-      return response;
-    }
-    await discard(response);
-    if (redirects >= OUTBOUND_MAX_REDIRECTS) {
-      throw blocked("network_blocked_by_policy.redirect", `media request redirected more than ${OUTBOUND_MAX_REDIRECTS} times`);
-    }
-    let next: URL | undefined;
-    try {
-      // An absolute location is judged as written, so an explicit port is seen before URL parsing drops a default one.
-      const target = /^[a-z][a-z0-9+.-]*:/iu.test(location.trim()) ? location.trim() : new URL(location, url).toString();
-      next = admitUrl(target, allowedHosts);
-    } catch {
-      next = undefined;
-    }
-    if (next === undefined) {
-      throw blocked("network_blocked_by_policy.redirect", "media request redirected off the allowed hosts");
-    }
-    if (next.origin !== url.origin) {
-      hopHeaders = Object.fromEntries(Object.entries(hopHeaders).filter(([name]) => !CROSS_ORIGIN_DROPPED.has(name.toLowerCase())));
-    }
-    url = next;
-  }
-}
-
 /** The caller's headers without a cookie or range headers of its own; the downloader sets ranges. */
 function baseHeaders(headers: Readonly<Record<string, string>> | undefined): Record<string, string> {
   return Object.fromEntries(Object.entries(headers ?? {}).filter(([name]) => !NEVER_SENT.has(name.toLowerCase())));
-}
-
-/**
- * The URL when it may be requested: https, no user info, no explicit port, a host name (not an
- * address) equal to an allowed host or below it at a label boundary.
- */
-function admitUrl(text: string, allowedHosts: readonly string[]): URL | undefined {
-  let url: URL;
-  try {
-    url = new URL(text);
-  } catch {
-    return undefined;
-  }
-  if (url.protocol !== "https:" || url.username !== "" || url.password !== "" || url.port !== "" || /^https:\/\/[^/?#]*:\d*(?:[/?#]|$)/iu.test(text.trim())) {
-    return undefined;
-  }
-  const host = url.hostname.toLowerCase();
-  if (host.startsWith("[") || isIP(host) !== 0) {
-    return undefined;
-  }
-  const allowed = allowedHosts.some((entry) => {
-    const name = entry.toLowerCase();
-    return name !== "" && (host === name || host.endsWith(`.${name}`));
-  });
-  return allowed ? url : undefined;
 }
 
 function parseLength(value: string | undefined): number | undefined {
@@ -397,25 +327,6 @@ function parseLength(value: string | undefined): number | undefined {
   }
   const length = Number(value.trim());
   return Number.isSafeInteger(length) ? length : undefined;
-}
-
-/** `bytes <start>-<end>/<total>` with a known total; anything else is unusable. */
-function parseContentRange(value: string | undefined): { start: number; end: number; total: number } | undefined {
-  const match = /^bytes (\d+)-(\d+)\/(\d+)$/u.exec(value?.trim() ?? "");
-  if (match === null) {
-    return undefined;
-  }
-  const [start, end, total] = [Number(match[1]), Number(match[2]), Number(match[3])];
-  if (![start, end, total].every(Number.isSafeInteger) || start > end || end >= total) {
-    return undefined;
-  }
-  return { start, end, total };
-}
-
-/** A strong entity tag as sent; weak (`W/`) or malformed tags cannot validate a resume. */
-function strongEtag(value: string | undefined): string | undefined {
-  const tag = value?.trim();
-  return tag !== undefined && /^"[^"]*"$/u.test(tag) ? tag : undefined;
 }
 
 function mediaType(value: string | undefined): string | undefined {
@@ -432,27 +343,6 @@ function matchesKind(type: string, kind: PlatformMediaKind): boolean {
     return type.startsWith("audio/") || type.startsWith("video/");
   }
   return type.startsWith(`${kind}/`);
-}
-
-/** Drops a redirect's body unread; its connection is not reused. */
-async function discard(response: OutboundResponse): Promise<void> {
-  if (response.destroy !== undefined) {
-    response.destroy();
-    return;
-  }
-  const iterator = response.body[Symbol.asyncIterator]();
-  try {
-    const first = await iterator.next();
-    if (first.done !== true) {
-      await iterator.return?.();
-    }
-  } catch {
-    // A broken redirect body does not matter; the next hop is a new request.
-  }
-}
-
-function blocked(code: RefinedErrorCode | undefined, message: string) {
-  return amberError("network_blocked_by_policy", message, code === undefined ? {} : { code });
 }
 
 function tooLarge(maxBytes: number) {

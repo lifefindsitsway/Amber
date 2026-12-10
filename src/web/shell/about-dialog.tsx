@@ -5,10 +5,10 @@ import { ApiError } from "../api/client.ts";
 import { useVersion } from "../api/queries.ts";
 import { ErrorView } from "../components/error-view.tsx";
 import { UpdateProgressLine } from "../desktop/desktop-integration.tsx";
-import { UpdateFailureNotice } from "../desktop/update-failure-notice.tsx";
+import { releasePageUrl, UpdateFailureNotice } from "../desktop/update-failure-notice.tsx";
 import { AUTO_CHECK_KEY, autoCheckEnabled, useBackupBusy, useUpdater, type UpdateState } from "../desktop/updater.ts";
 import { useDesktop } from "../desktop/use-desktop.ts";
-import { Button } from "../ui/button.tsx";
+import { Button, buttonClass } from "../ui/button.tsx";
 import { Checkbox } from "../ui/checkbox.tsx";
 import { Loading } from "../ui/feedback.tsx";
 import { Modal } from "../ui/modal.tsx";
@@ -18,7 +18,7 @@ const LICENSE = "AGPL-3.0";
 
 /**
  * "About Amber" from the account menu: version, run mode, license and the
- * source repository; in the desktop client also the update area.
+ * source repository; in the desktop client and in server mode also the update area.
  */
 export function AboutDialog(props: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const { t } = useTranslation();
@@ -50,7 +50,7 @@ export function AboutDialog(props: { open: boolean; onOpenChange: (open: boolean
               </a>
             </dd>
           </dl>
-          {desktop ? <UpdateArea /> : null}
+          {desktop ? <UpdateArea /> : version.data.mode === "server" ? <ServerUpdateArea /> : null}
         </>
       )}
     </Modal>
@@ -75,14 +75,9 @@ function useStatusLine(update: UpdateState): string | undefined {
   }
 }
 
-/** Manual check, the automatic-check switch, progress and the fallback download page. Results show here, never as the card. */
-function UpdateArea() {
-  const { t } = useTranslation();
-  const update = useUpdater();
-  const backupBusy = useBackupBusy();
-  const { controller } = update;
+/** The device-level 「启动时自动检查更新」 preference, shared by both run modes. */
+function useAutoCheckPreference(): [boolean, (on: boolean) => void] {
   const [autoCheck, setAutoCheck] = useState(autoCheckEnabled);
-  const busy = update.status === "checking" || update.status === "downloading" || update.status === "installing";
   const toggle = (on: boolean): void => {
     setAutoCheck(on);
     try {
@@ -91,6 +86,17 @@ function UpdateArea() {
       // Not remembered; the next start checks as before.
     }
   };
+  return [autoCheck, toggle];
+}
+
+/** Manual check, the automatic-check switch, progress and the fallback download page. Results show here, never as the card. */
+function UpdateArea() {
+  const { t } = useTranslation();
+  const update = useUpdater();
+  const backupBusy = useBackupBusy();
+  const { controller } = update;
+  const [autoCheck, toggle] = useAutoCheckPreference();
+  const busy = update.status === "checking" || update.status === "downloading" || update.status === "installing";
   const line = useStatusLine(update);
   const failure = update.status === "failed" ? update.error : undefined;
   return (
@@ -135,6 +141,48 @@ function UpdateArea() {
         </a>
         {" · "}
         {t("shell.about.update.manualDownloadHint")}
+      </p>
+    </section>
+  );
+}
+
+/**
+ * Server mode's update area: the same check, status line and switch as the client's. A server
+ * is upgraded by hand following its deployment guide, so a found version links to its release
+ * page instead of being downloaded.
+ */
+function ServerUpdateArea() {
+  const { t } = useTranslation();
+  const update = useUpdater();
+  const { controller } = update;
+  const [autoCheck, toggle] = useAutoCheckPreference();
+  const line = useStatusLine(update);
+  const failure = update.status === "failed" ? update.error : undefined;
+  return (
+    <section className="mt-6 border-t border-line pt-6" data-testid="about-update">
+      <h3 className="mb-3 text-sm font-semibold">{t("shell.about.update.title")}</h3>
+      {line === undefined && failure === undefined ? null : (
+        <div className="mb-3" data-testid="about-update-status">
+          {failure === undefined ? <p className="text-sm">{line}</p> : <UpdateFailureNotice error={failure} version={update.version} server />}
+        </div>
+      )}
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <Button size="sm" disabled={update.status === "checking"} onClick={() => void controller.check({ manual: true })} data-testid="about-update-check">
+          {t("shell.about.update.check")}
+        </Button>
+        {update.status === "available" ? (
+          <a href={releasePageUrl(update.version)} target="_blank" rel="noopener noreferrer" className={buttonClass("primary", "sm")} data-testid="about-update-release-notes">
+            {t("shell.about.update.releaseNotes")}
+          </a>
+        ) : null}
+      </div>
+      <div className="mb-3">
+        <Checkbox checked={autoCheck} onChange={(event) => toggle(event.target.checked)} data-testid="about-update-auto">
+          {t("shell.about.update.autoCheck")}
+        </Checkbox>
+      </div>
+      <p className={NOTE_TEXT_CLASS} data-testid="about-update-server-hint">
+        {t("shell.about.update.serverHint")}
       </p>
     </section>
   );

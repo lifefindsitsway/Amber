@@ -1,10 +1,11 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { OUTBOUND_MAX_REDIRECTS, PLATFORM_PAGE_MAX_BYTES, SHORTLINK_MAX_HOPS } from "../../../../shared/defaults.ts";
+import { ONLINE_STREAM_MAX_HEIGHT, OUTBOUND_MAX_REDIRECTS, PLATFORM_PAGE_MAX_BYTES, SHORTLINK_MAX_HOPS } from "../../../../shared/defaults.ts";
 import { cacheQualityTier } from "../../../../shared/cache-file-name.ts";
 import { BYTES_PER_MB } from "../../../../shared/units.ts";
 import { amberError, isAmberError } from "../../../domain/errors.ts";
 import { cookieHeaderFor, parseNetscapeCookies } from "../../../domain/platform-cookie.ts";
+import type { MediaRelay, RelayedBody, RelayedMedia, RelayedMediaHandle, RelayedRange } from "../../../ports/media-relay.ts";
 import type { OutboundHttpClient } from "../../../ports/outbound-http.ts";
 import type {
   CanonicalSubtitle,
@@ -24,6 +25,7 @@ import type {
 } from "../../../ports/platform-source.ts";
 import { downloadPlatformMedia, PLATFORM_MEDIA_MAX_BYTES, type PlatformMediaDownload, type PlatformMediaKind } from "../download.ts";
 import { platformGetBytes, platformGetText } from "../http.ts";
+import { onlineStreamUnavailable, PlatformMediaRelay } from "../relayed-stream.ts";
 import { trustedImageUrl } from "../shared.ts";
 import { probeMp4, type Mp4RangeReader } from "./mp4-header.ts";
 import { loggedInOf, notePageDetail, XIAOHONGSHU_MEDIA_DOMAINS, type NoteDetail, type NotePageForm, type NoteStream } from "./page.ts";
@@ -141,23 +143,38 @@ function pickChoice(choices: readonly VideoChoice[], target: VideoTarget): Video
 }
 
 /**
+ * The stream online play takes: the highest tier within `ONLINE_STREAM_MAX_HEIGHT`, the larger
+ * picture then the larger file within a tier. Only the page's H.264 MP4 streams, which carry
+ * the sound, are candidates; the untranscoded upload is not, as nothing short of reading its
+ * header tells its codec. Never another stream in place of none.
+ */
+export function onlineStreamOf(streams: readonly NoteStream[]): NoteStream | undefined {
+  const tierOf = (stream: NoteStream) => cacheQualityTier(stream.height, stream.width);
+  return streams
+    .filter((stream) => tierOf(stream) <= ONLINE_STREAM_MAX_HEIGHT)
+    .sort((a, b) => tierOf(b) - tierOf(a) || b.width * b.height - a.width * a.height || b.sizeBytes - a.sizeBytes)[0];
+}
+
+/**
  * Xiaohongshu video notes, read by Amber itself (no yt-dlp): the mobile share page first, the
  * desktop page when that redirects to the login page, a stored login only when both do. Media
  * and covers are fetched without a login. Neither logs nor error messages carry a page URL,
  * whose `xsec_token` grants access to the note.
  */
-export class XiaohongshuAdapter implements PlatformSourceAdapter {
+export class XiaohongshuAdapter implements PlatformSourceAdapter, MediaRelay {
   readonly kind = "xiaohongshu" as const;
   readonly trustedHosts: readonly string[] = XIAOHONGSHU_TRUSTED_HOSTS;
   readonly cookieDomains = XIAOHONGSHU_COOKIE_DOMAINS;
   protected readonly http: OutboundHttpClient;
   protected readonly download: PlatformMediaDownload;
   protected readonly now: () => number;
+  private readonly relay: PlatformMediaRelay;
 
   constructor(options: XiaohongshuAdapterOptions) {
     this.http = options.http;
     this.download = options.download ?? downloadPlatformMedia;
     this.now = options.now ?? Date.now;
+    this.relay = new PlatformMediaRelay(this.http);
   }
 
   parse(url: string): ParsedPlatformUrl | null {
@@ -352,6 +369,34 @@ export class XiaohongshuAdapter implements PlatformSourceAdapter {
     });
     // Media is always fetched without the login.
     return { sizeBytes, mimeType: "video/mp4", height: choice.height, acquisition: "guest" };
+  }
+
+  /**
+   * Reads the note like `fetchMetadata` and pins the stream `onlineStreamOf` picks, probing its
+   * addresses (main first) without the login. A link without its access parameter is expired
+   * and nothing is asked.
+   */
+  async resolveRelayedStream(ref: PlatformContentRef, auth: PlatformCredential | undefined, signal: AbortSignal): Promise<RelayedMedia> {
+    if (this.accessParams(ref).xsecToken === undefined) {
+      throw amberError("invalid_request", "the source link lacks its access parameter", { code: "invalid_request.link_expired" });
+    }
+    const note = await this.note(ref, auth, signal);
+    if (note.type !== "video") {
+      throw notVideo();
+    }
+    const stream = onlineStreamOf(note.streams);
+    if (stream === undefined) {
+      throw onlineStreamUnavailable();
+    }
+    return this.relay.pin(
+      { urls: stream.urls, height: stream.height, declaredBytes: stream.sizeBytes },
+      { allowedHosts: XIAOHONGSHU_MEDIA_DOMAINS, trustedHosts: this.trustedHosts },
+      signal,
+    );
+  }
+
+  openRelayedStream(handle: RelayedMediaHandle, range: RelayedRange | undefined, signal: AbortSignal): Promise<RelayedBody> {
+    return this.relay.open(handle, range, signal);
   }
 
   async fetchCover(coverUrl: string, output: { path: string }, options: { maxBytes: number }, signal: AbortSignal): Promise<{ sizeBytes: number }> {

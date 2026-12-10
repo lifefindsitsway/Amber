@@ -29,6 +29,7 @@ import type { RetranscribeService } from "../../application/retranscribe.ts";
 import type { TrashService } from "../../application/trash.ts";
 import { FileTooLargeError } from "../../ports/file-store.ts";
 import { principalOf } from "../auth.ts";
+import { abortStalledUpload } from "../upload-stall.ts";
 import { idempotencyKeyOf, parseInput, sendValidated } from "../validation.ts";
 import { coverFetchRequestSchema, sendCoverImage } from "./covers.ts";
 
@@ -223,6 +224,7 @@ export function registerUploadRoute(app: FastifyInstance, deps: { localImport: L
     }
   };
   app.post("/api/contents/upload", { onSend: closeIfBodyUnread }, async (request, reply) => {
+    abortStalledUpload(request);
     const key = idempotencyKeyOf(request);
     const limitBytes = deps.localImport.uploadLimitBytes;
     const multipart = request.parts({

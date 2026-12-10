@@ -23,6 +23,7 @@ import { FfmpegSubtitleMuxer } from "./adapters/media-ingest/ffmpeg-subtitle-mux
 import { BundledSubtitleFont, bundledReaderFonts, SUBTITLE_FONT_FILE } from "./api/routes/fonts.ts";
 import { FfmpegMediaIngest } from "./adapters/media-ingest/ffmpeg-media-ingest.ts";
 import { PolicyOutboundHttpClient } from "./adapters/outbound-http/policy-client.ts";
+import { HttpUpdateFeed } from "./adapters/update-feed/index.ts";
 import { BilibiliAdapter } from "./adapters/platform/bilibili/index.ts";
 import { platformContentUrl } from "./adapters/platform/content-url.ts";
 import { downloadPlatformMedia } from "./adapters/platform/download.ts";
@@ -41,10 +42,11 @@ import { MASTER_KEY_ENV, resolveMasterKey } from "./adapters/secret-store/master
 import { LOCAL_MASTER_KEY_ROTATION, ServerMasterKeyRotation } from "./adapters/secret-store/rotation.ts";
 import { Argon2PasswordHasher, ServerAuthAdapter, SetupToken } from "./adapters/auth/server/index.ts";
 import { openDatabase } from "./adapters/sqlite/database.ts";
+import { DataDirLock } from "./adapters/sqlite/data-dir-lock.ts";
 import { SqliteBackupStore } from "./adapters/sqlite/backup-store.ts";
 import { TarBackupArchiveWriter } from "./adapters/backup/archive-writer.ts";
 import { Maintenance } from "./api/maintenance.ts";
-import { BackupExportService } from "./application/backup-export.ts";
+import { BackupExportService, SERVER_BACKUP_EXPORT_REF } from "./application/backup-export.ts";
 import { RestoreReadinessService } from "./application/restore-readiness.ts";
 import { recoverInterruptedRestore } from "./restore.ts";
 import { SqliteRepository } from "./adapters/sqlite/repository.ts";
@@ -54,9 +56,11 @@ import { buildApp, type RegisteredRoute, type ServerAuthDeps } from "./app.ts";
 import { readProxyConfiguration, SystemProxyState } from "./adapters/system-proxy/index.ts";
 import { CoverBackfillService } from "./application/cover-backfill.ts";
 import type { NetworkRouter, NetworkStatusReader } from "./ports/network-route.ts";
-import { AdminService, type AdminTaskControl } from "./application/admin.ts";
+import { AdminService } from "./application/admin.ts";
+import { UpdateCheckService } from "./application/update-check.ts";
 import { AsrProfileService } from "./application/asr-profile.ts";
-import { AuthService, ensureAdminBootstrap } from "./application/auth.ts";
+import { AuthService, checkServerAccount, ensureAdminBootstrap } from "./application/auth.ts";
+import { PasswordHashLimiter } from "./application/password-hash-limiter.ts";
 import { CacheRootService } from "./application/cache-root.ts";
 import { ChapterService } from "./application/chapters.ts";
 import { ExportService } from "./application/export.ts";
@@ -68,6 +72,7 @@ import { NoteService } from "./application/notes.ts";
 import { FigureImageProcessor } from "./application/figure-images.ts";
 import { FigureService } from "./application/figures.ts";
 import { DanmakuService, danmakuSummaryIn } from "./application/danmaku.ts";
+import { ContentStreamService } from "./application/content-stream.ts";
 import { ContentPackExportService } from "./application/content-pack-export.ts";
 import { ContentPackImportService } from "./application/content-pack-import.ts";
 import { CONTENT_PACK_WORK_DIR, PackJobSlots } from "./application/content-pack-jobs.ts";
@@ -104,7 +109,6 @@ import { RelinkService } from "./application/relink.ts";
 import { RetranscribeService } from "./application/retranscribe.ts";
 import { SearchService } from "./application/search.ts";
 import { SessionRevocations } from "./application/session-revocations.ts";
-import { StorageQuota } from "./application/storage-quota.ts";
 import { SettingsService } from "./application/settings.ts";
 import { SummaryService } from "./application/summaries.ts";
 import { ensureBuiltinSummaryTemplates, SummaryTemplateService } from "./application/summary-templates.ts";
@@ -117,6 +121,7 @@ import type { TaskExecution } from "./application/trash-guard.ts";
 import { UsageAnalyticsService } from "./application/usage-analytics.ts";
 import { UsageService } from "./application/usage.ts";
 import { WebSearchService } from "./application/web-search.ts";
+import { checkDeployment, deploymentSummary, parseListenPublic } from "./deployment.ts";
 import { DescriptionClock } from "./domain/content-description.ts";
 import { AssetJanitor } from "./pipeline/asset-janitor.ts";
 import { CacheDownloadLedger } from "./pipeline/cache-download-ledger.ts";
@@ -249,9 +254,23 @@ export async function compose(config: ComposeConfig): Promise<Composition> {
     // An interrupted restore is settled before anything opens the database it may replace.
     startupLog("restore_recovery", { outcome: await recoverInterruptedRestore(layout.root) });
   }
-  const { db, from, to, backupPath } = openDatabase(layout.database, { backupDir: layout.backups });
+  // Server mode: one process per data directory (a second server, `reset-password`), taken
+  // before the database opens. The desktop shell keeps the client to one instance itself.
+  const dataDirLock = config.mode === "server" ? DataDirLock.acquire(layout.root) : undefined;
+  const { db, from, to, backupPath } = releasedOnFailure(() => openDatabase(layout.database, { backupDir: layout.backups }), () => dataDirLock?.release());
   startupLog("database_ready", { schemaFrom: from, schemaTo: to, ...(backupPath === undefined ? {} : { backupPath }) });
   const repository = new SqliteRepository(db);
+  if (config.mode === "server") {
+    // First of all: a refused start (account state) writes nothing (no templates, master key or settings).
+    const account = releasedOnFailure(
+      () => checkServerAccount(repository),
+      () => {
+        db.close();
+        dataDirLock?.release();
+      },
+    );
+    startupLog("server_account", { state: account });
+  }
   if (config.mode === "local") {
     ensureLocalUser(repository);
   }
@@ -344,8 +363,6 @@ export async function compose(config: ComposeConfig): Promise<Composition> {
   const subtitleFont = new BundledSubtitleFont(join(fontsDir, SUBTITLE_FONT_FILE));
   const readerFonts = bundledReaderFonts(fontsDir);
   const muxer = new FfmpegSubtitleMuxer({ runner, binDir: config.binDir, fontPath: subtitleFont.path, env: childProcessEnv(config.env) });
-  // Server mode only: uploads count against `storageLimitGB`; local files are only referenced, never copied.
-  const quota = config.mode === "server" ? new StorageQuota({ repository, files }) : undefined;
   // Local mode: one key verifies the shell's file grants and signs the sidecar's burn-output grants.
   const grants = config.mode === "local" ? new HmacFileGrantVerifier(config.fileGrantKey) : undefined;
   const localImport = new LocalImportService({
@@ -358,7 +375,6 @@ export async function compose(config: ComposeConfig): Promise<Composition> {
     settings: instanceSettings,
     heavy,
     ...(grants === undefined ? {} : { grants }),
-    ...(quota === undefined ? {} : { quota }),
   });
   const subtitleImport = new SubtitleImportService({ repository, ...(grants === undefined ? {} : { grants }) });
   const mediaAssets = new MediaAssetService({ repository, media, gate, locks: cachePaths, ...(grants === undefined ? {} : { grants }) });
@@ -366,6 +382,10 @@ export async function compose(config: ComposeConfig): Promise<Composition> {
   const hostBrowserInEffect = hostBrowserSwitch(config);
   if (hostBrowserInEffect.requested && !hostBrowserInEffect.effective) {
     startupLog("host_browser_ignored", { reason: hostBrowserInEffect.ignoredBecause });
+  }
+  if (config.mode === "server") {
+    const { host, port } = listenAddress(config.env);
+    startupLog("deployment", deploymentSummary({ listenHost: host, port, publicOrigin: config.publicOrigin, trustedProxyCidrs: config.trustedProxyCidrs, hostBrowser: hostBrowserInEffect.effective }));
   }
   const ytDlp = new YtDlp({
     runner,
@@ -546,26 +566,23 @@ export async function compose(config: ComposeConfig): Promise<Composition> {
     version: packageJson.version,
     fontMetrics: new BundledFontMetrics(join(fontsDir, SUBTITLE_FONT_FILE), lateLogger(() => appLogger?.child({ component: "export" }))),
   });
-  const clientMedia =
-    config.mode === "local"
-      ? new ClientMediaTaskService({
-          repository,
-          bus,
-          control,
-          disk: files,
-          cache: media.cache,
-          cacheFileExists: (ref) => statSync(media.cache.pathOf(ref), { throwIfNoEntry: false }) !== undefined,
-          sameVolume: cacheSharesDataVolume,
-          ledger: cacheLedger,
-          holds: cacheHoldRegistry,
-          recoverSwaps: recoverCacheSwaps,
-          platforms: platformAccess,
-          heavy,
-          settings: instanceSettings,
-          media,
-          muxer,
-        })
-      : undefined;
+  const clientMedia = new ClientMediaTaskService({
+    repository,
+    bus,
+    control,
+    disk: files,
+    cache: media.cache,
+    cacheFileExists: (ref) => statSync(media.cache.pathOf(ref), { throwIfNoEntry: false }) !== undefined,
+    sameVolume: cacheSharesDataVolume,
+    ledger: cacheLedger,
+    holds: cacheHoldRegistry,
+    recoverSwaps: recoverCacheSwaps,
+    platforms: platformAccess,
+    heavy,
+    settings: instanceSettings,
+    media,
+    muxer,
+  });
   const relink = grants === undefined ? undefined : new RelinkService({ repository, ingest, grants, heavy });
   const summaryTemplates = new SummaryTemplateService({ repository });
   const prompts = new PromptService({ repository });
@@ -593,34 +610,29 @@ export async function compose(config: ComposeConfig): Promise<Composition> {
     logger: lateLogger(() => appLogger?.child({ component: "trash" })),
   });
   lateTrash = trash;
-  // Local mode only: interrupted cache replacements waiting for the user.
-  const cacheHolds =
-    grants === undefined
-      ? undefined
-      : new CacheHoldService({
-          repository,
-          cache: media.cache,
-          holds: cacheHoldRegistry,
-          locks: cachePaths,
-          gate,
-          logger: lateLogger(() => appLogger?.child({ component: "cache_holds" })),
-        });
-  // Local mode only: the video cache location and its move.
-  cacheRoot =
-    grants === undefined
-      ? undefined
-      : new CacheRootService({
-          repository,
-          settings: instanceSettings,
-          media,
-          gate,
-          grants,
-          dataDir: layout.root,
-          storeFactory: (dir, options) => new FlatCacheFileStore(dir, options),
-          fileDeleter,
-          ...(cacheHolds === undefined ? {} : { holds: () => cacheHolds.list() }),
-          logger: lateLogger(() => appLogger?.child({ component: "cache_root" })),
-        });
+  // Interrupted cache replacements waiting for the user.
+  const cacheHolds = new CacheHoldService({
+    repository,
+    cache: media.cache,
+    holds: cacheHoldRegistry,
+    locks: cachePaths,
+    gate,
+    logger: lateLogger(() => appLogger?.child({ component: "cache_holds" })),
+  });
+  // The video cache location: local mode moves it to a folder the shell signed, server mode to a server folder the admin names.
+  cacheRoot = new CacheRootService({
+    repository,
+    settings: instanceSettings,
+    media,
+    gate,
+    ...(grants === undefined ? {} : { grants }),
+    serverFolders: config.mode === "server",
+    dataDir: layout.root,
+    storeFactory: (dir, options) => new FlatCacheFileStore(dir, options),
+    fileDeleter,
+    holds: () => cacheHolds.list(),
+    logger: lateLogger(() => appLogger?.child({ component: "cache_root" })),
+  });
   const search = new SearchService({ repository, speakerLineage });
   const notes = new NoteService({ repository, logger: lateLogger(() => appLogger?.child({ component: "notes" })) });
   const figures = new FigureService({
@@ -634,6 +646,12 @@ export async function compose(config: ComposeConfig): Promise<Composition> {
     backgroundReady: () => backgroundReady,
   });
   const danmaku = new DanmakuService({ repository, platforms, logger: lateLogger(() => appLogger?.child({ component: "danmaku" })) });
+  const contentStream = new ContentStreamService({
+    repository,
+    platforms: platformAccess,
+    tickets: config.mode === "local",
+    logger: lateLogger(() => appLogger?.child({ component: "content_stream" })),
+  });
   const contentPackEngine = createContentPackEngine({
     mode: config.mode,
     repository,
@@ -668,7 +686,6 @@ export async function compose(config: ComposeConfig): Promise<Composition> {
       disk: files,
       settings: instanceSettings,
       slots: contentPackSlots,
-      ...(quota === undefined ? {} : { quota }),
       // Declared further down; read only once requests arrive.
       backgroundReady: () => backgroundReady,
     }),
@@ -688,33 +705,32 @@ export async function compose(config: ComposeConfig): Promise<Composition> {
       workDir: contentPackWorkDir,
       disk: files,
       settings: instanceSettings,
-      ...(quota === undefined ? {} : { quota }),
       slots: contentPackSlots,
       backgroundReady: () => backgroundReady,
     }),
   };
   const speakers = new SpeakerService({ repository });
-  // Local mode only: the client backup and the maintenance state before an update install.
+  // The backup export in both modes: the desktop client writes to the file the user picked, a
+  // server into its temporary area for a download. The maintenance state before an update
+  // install exists in local mode only.
   let backgroundReady = false;
-  const backupStore = grants === undefined ? undefined : new SqliteBackupStore({ db, file: layout.database });
-  const backupExport =
-    grants === undefined || backupStore === undefined
-      ? undefined
-      : new BackupExportService({
-          repository,
-          store: backupStore,
-          writer: new TarBackupArchiveWriter(),
-          grants,
-          gate,
-          cache: media.cache,
-          chat,
-          backgroundReady: () => backgroundReady,
-          exportDir: join(layout.root, "tmp", "export"),
-          version: packageJson.version,
-          logger: lateLogger(() => appLogger?.child({ component: "backup_export" })),
-        });
+  const backupStore = new SqliteBackupStore({ db, file: layout.database, originalKind: config.mode === "local" ? "external_local" : "managed_upload" });
+  const backupExport = new BackupExportService({
+    repository,
+    store: backupStore,
+    writer: new TarBackupArchiveWriter(),
+    ...(grants === undefined ? {} : { grants }),
+    ...(config.mode === "server" ? { server: { files, settings: instanceSettings } } : {}),
+    gate,
+    cache: media.cache,
+    chat,
+    backgroundReady: () => backgroundReady,
+    exportDir: files.pathOf(SERVER_BACKUP_EXPORT_REF),
+    version: packageJson.version,
+    logger: lateLogger(() => appLogger?.child({ component: "backup_export" })),
+  });
   const maintenance =
-    backupExport === undefined
+    config.mode !== "local"
       ? undefined
       : new Maintenance({
           gate,
@@ -722,20 +738,17 @@ export async function compose(config: ComposeConfig): Promise<Composition> {
           chatInflight: () => chat.hasAnyInflight(),
           backupExportActive: () => backupExport.active(),
         });
-  const backup =
-    backupExport === undefined || backupStore === undefined
-      ? undefined
-      : { backupExport, restoreReadiness: new RestoreReadinessService({ repository, store: backupStore }) };
-  // Revocations are shared by the AuthAdapter, SSE streams and the administration.
+  const backup = { backupExport, restoreReadiness: new RestoreReadinessService({ repository, store: backupStore }) };
+  // Revocations are shared by the AuthAdapter, SSE streams and the auth service.
   const revocations = new SessionRevocations();
-  const hasher = new Argon2PasswordHasher();
-  const adminControl: AdminTaskControl = { ...control, ...taskExecution };
+  // Every password hash and verification of the instance shares one limiter.
+  const hasher = new PasswordHashLimiter(new Argon2PasswordHasher());
   let auth: AuthAdapter;
   let serverAuth: ServerAuthDeps | undefined;
   let setupToken: SetupToken | undefined;
   if (config.mode === "server") {
-    // An instance without any login credential takes its first administrator from the
-    // environment, or else opens the wizard behind a fresh setup token.
+    // An instance without its account takes the administrator from the environment, or
+    // else opens the wizard behind a fresh setup token.
     const bootstrap = await ensureAdminBootstrap({ repository, hasher, env: config.env });
     startupLog("admin_bootstrap", { outcome: bootstrap });
     setupToken = bootstrap === "setup_required" ? new SetupToken() : undefined;
@@ -750,22 +763,15 @@ export async function compose(config: ComposeConfig): Promise<Composition> {
   }
   const admin = new AdminService({
     repository,
-    bus,
-    control: adminControl,
-    chat,
-    hasher,
-    revocations,
-    files,
-    fileDeleter,
-    coverBackfill,
     platformLogins,
     // Local mode: the desktop shell rotates the key in Credential Manager after the reset.
     rotation:
       config.mode === "server"
         ? new ServerMasterKeyRotation({ keyMode: keyModeOf(config.env), secretsDir: layout.secrets, store: secrets })
         : LOCAL_MASTER_KEY_ROTATION,
-    logger: lateLogger(() => appLogger?.child({ component: "admin" })),
   });
+  // The desktop client checks the feed itself; a server checks it here, through the outbound policy.
+  const updateCheck = config.mode === "server" ? new UpdateCheckService({ feed: new HttpUpdateFeed({ http }), version: packageJson.version }) : undefined;
   const { app, logger, routes } = await buildApp({
     mode: config.mode,
     auth,
@@ -811,53 +817,53 @@ export async function compose(config: ComposeConfig): Promise<Composition> {
     notes,
     figures,
     danmaku,
+    contentStream,
     contentPacks,
     speakers,
     localImport,
     subtitleImport,
     media: mediaAssets,
-    ...(clientMedia === undefined ? {} : { clientMedia }),
+    clientMedia,
     ...(relink === undefined ? {} : { relink }),
-    ...(cacheRoot === undefined ? {} : { cacheRoot }),
-    ...(cacheHolds === undefined ? {} : { cacheHolds }),
-    ...(quota === undefined ? {} : { storageQuota: quota }),
+    cacheRoot,
+    cacheHolds,
     ...(maintenance === undefined ? {} : { maintenance }),
-    ...(backup === undefined ? {} : { backup }),
+    backup,
+    ...(updateCheck === undefined ? {} : { updateCheck }),
     version: packageJson.version,
     log: { level: config.logLevel, destination: config.logDestination },
     ...(config.mode === "local" ? { corsOrigin: TAURI_ORIGIN } : { webRoot: config.webRoot ?? defaultWebRoot() }),
   });
   appLogger = logger;
-  // Platform caches and burned videos exist only on the desktop client.
-  const clientExecutors =
-    config.mode !== "local"
-      ? {}
-      : {
-          cache_media: new CacheMediaStageExecutor({
-            repository,
-            media,
-            platforms: platformAccess,
-            ingest,
-            muxer,
-            settings: instanceSettings,
-            sameVolume: cacheSharesDataVolume,
-            ledger: cacheLedger,
-            locks: cachePaths,
-            holds: cacheHoldRegistry,
-            recoverSwaps: recoverCacheSwaps,
-            logger: logger.child({ component: "cache_media" }),
-          }),
-          burn: new BurnStageExecutor({
-            repository,
-            files,
-            media,
-            burner: new FfmpegVideoBurner({ runner, binDir: config.binDir, fontsDir, env: childProcessEnv(config.env) }),
-            subtitles: (owner, contentId, request) => exports.exportContentOf(owner, contentId, request).body,
-            muxer,
-            styledSubtitles: (owner, contentId, request) => exports.styledAssOf(owner, contentId, request),
-            fontDigest: () => subtitleFont.digest(),
-          }),
-        };
+  // Both modes cache platform videos and export subtitled videos.
+  const clientExecutors = {
+    cache_media: new CacheMediaStageExecutor({
+      repository,
+      media,
+      platforms: platformAccess,
+      ingest,
+      muxer,
+      settings: instanceSettings,
+      sameVolume: cacheSharesDataVolume,
+      ledger: cacheLedger,
+      locks: cachePaths,
+      holds: cacheHoldRegistry,
+      recoverSwaps: recoverCacheSwaps,
+      logger: logger.child({ component: "cache_media" }),
+    }),
+    burn: new BurnStageExecutor({
+      repository,
+      files,
+      media,
+      burner: new FfmpegVideoBurner({ runner, binDir: config.binDir, fontsDir, env: childProcessEnv(config.env) }),
+      subtitles: (owner, contentId, request) => exports.exportContentOf(owner, contentId, request).body,
+      muxer,
+      styledSubtitles: (owner, contentId, request) => exports.styledAssOf(owner, contentId, request),
+      fontDigest: () => subtitleFont.digest(),
+      // The product grows inside the data directory, so the run stops once the directory's watermark (cap included) is crossed.
+      dataDir: { disk: files, settings: instanceSettings },
+    }),
+  };
   scheduler = new Scheduler({
     repository,
     secrets,
@@ -936,7 +942,7 @@ export async function compose(config: ComposeConfig): Promise<Composition> {
         // The sweep finishes before the scheduler runs anything.
         await janitor.sweep().catch((error: unknown) => startupLog("asset_sweep_failed", { message: String(error) }));
         try {
-          backupExport?.sweepLeftovers();
+          backupExport.sweepLeftovers();
         } catch (error) {
           startupLog("backup_export_sweep_failed", { message: String(error) });
         }
@@ -969,7 +975,7 @@ export async function compose(config: ComposeConfig): Promise<Composition> {
       await platformLogins.close();
       maintenance?.disarm();
       // A running export reads the database and the cache files; it stops before either closes.
-      await backupExport?.close();
+      await backupExport.close();
       // Content pack jobs read the database and place files; they stop before either closes.
       await contentPacks.exports.close();
       await contentPacks.imports.close();
@@ -982,10 +988,22 @@ export async function compose(config: ComposeConfig): Promise<Composition> {
       await fileDeleter.stop();
       // A copy still running is rolled back before the database closes under it.
       await cacheRoot?.close();
+      contentStream.closeAll();
       await app.close();
       db.close();
+      dataDirLock?.release();
     },
   };
+}
+
+/** Runs `work`; when it throws, runs `cleanup` before rethrowing. */
+function releasedOnFailure<T>(work: () => T, cleanup: () => void): T {
+  try {
+    return work();
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
 }
 
 /** How often deleted figures past their retention are purged while the server runs. */
@@ -1049,12 +1067,14 @@ export function readConfig(env: NodeJS.ProcessEnv): ComposeConfig {
     }
     return { ...common, mode, token, fileGrantKey: parseFileGrantKey(env[FILE_GRANT_KEY_ENV]) } satisfies LocalConfig;
   }
-  return {
+  const server = {
     ...common,
     mode,
     publicOrigin: parsePublicOrigin(env["AMBER_PUBLIC_ORIGIN"]),
     trustedProxyCidrs: (env["AMBER_TRUSTED_PROXY_CIDRS"] ?? "").split(",").map((entry) => entry.trim()).filter((entry) => entry !== ""),
   } satisfies ServerConfig;
+  checkDeployment({ listenHost: listenAddress(env).host, publicOrigin: server.publicOrigin, trustedProxyCidrs: server.trustedProxyCidrs, listenPublic: parseListenPublic(env["AMBER_LISTEN_PUBLIC"]) });
+  return server;
 }
 
 /**

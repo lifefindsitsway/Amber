@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { LocalAuthAdapter } from "../../../../src/server/adapters/auth/local/index.ts";
+import { buildApp } from "../../../../src/server/app.ts";
+import type { AuthService } from "../../../../src/server/application/auth.ts";
 import type { MediaAsset } from "../../../../src/server/domain/media-asset.ts";
+import { SSE_HEARTBEAT_MS } from "../../../../src/shared/defaults.ts";
 import { BOB_TOKEN, createLocalContent, createTaskOfKind, LOCAL, LOCAL_TOKEN } from "../../../fixtures/pipeline/harness.ts";
 import { createMediaStack, type MediaStack } from "../../../fixtures/pipeline/media-stack.ts";
 import { countRows } from "../../../tools/sqlite.ts";
@@ -90,6 +94,171 @@ describe("GET / HEAD /api/media/:assetId [server]", () => {
     const response = await app.inject({ method: "GET", url: `/api/media/${asset.id}`, headers: auth });
     expect(response.statusCode).toBe(404);
     expect(response.json().error.class).toBe("not_found");
+  });
+});
+
+describe("GET / HEAD /api/media/:assetId/download [server]", () => {
+  it("sends a platform cache as an attachment under its file name, with HEAD and single ranges, naming no server path", async () => {
+    const { s, asset } = await withAsset("platform_cache");
+    const { app } = await s.app("server");
+    const disposition = `attachment; filename*=UTF-8''${encodeURIComponent(`课程 ${asset.id}.mp4`)}`;
+    const whole = await app.inject({ method: "GET", url: `/api/media/${asset.id}/download`, headers: auth });
+    expect(whole.statusCode).toBe(200);
+    expect(whole.headers).toMatchObject({ "content-disposition": disposition, "content-type": "video/mp4", "content-length": String(BODY.length), "accept-ranges": "bytes", "cache-control": "no-store" });
+    expect(whole.rawPayload).toEqual(BODY);
+    expect(JSON.stringify(whole.headers)).not.toContain(s.h.dir);
+    const head = await app.inject({ method: "HEAD", url: `/api/media/${asset.id}/download`, headers: auth });
+    expect(head.statusCode).toBe(200);
+    expect(head.headers).toMatchObject({ "content-disposition": disposition, "content-length": String(BODY.length) });
+    expect(head.rawPayload.length).toBe(0);
+    const part = await app.inject({ method: "GET", url: `/api/media/${asset.id}/download`, headers: { ...auth, range: "bytes=100-199" } });
+    expect(part.statusCode).toBe(206);
+    expect(part.headers).toMatchObject({ "content-range": `bytes 100-199/${BODY.length}`, "content-length": "100", "content-disposition": disposition });
+    expect(part.rawPayload).toEqual(BODY.subarray(100, 200));
+    const beyond = await app.inject({ method: "GET", url: `/api/media/${asset.id}/download`, headers: { ...auth, range: `bytes=${BODY.length}-` } });
+    expect(beyond.statusCode).toBe(416);
+    expect(beyond.headers["content-disposition"]).toBeUndefined();
+  });
+
+  it("answers not_found for another user's cache, a trashed Content's, a missing or evicted one, other kinds and a file gone from disk", async () => {
+    const { s, asset, contentId } = await withAsset("platform_cache");
+    const { app } = await s.app("server");
+    const download = async (id: string, headers: Record<string, string> = auth) => {
+      const response = await app.inject({ method: "GET", url: `/api/media/${id}/download`, headers });
+      expect(response.json().error.class).toBe("not_found");
+      return response.statusCode;
+    };
+    expect(await download(asset.id, { authorization: `Bearer ${BOB_TOKEN}` })).toBe(404);
+    for (const availability of ["missing", "evicted"] as const) {
+      s.h.repository.withTransaction((scope) => scope.mediaAssets.update(LOCAL.userId, { ...asset, availability }));
+      expect(await download(asset.id)).toBe(404);
+    }
+    s.h.repository.withTransaction((scope) => scope.mediaAssets.update(LOCAL.userId, asset));
+    const upload: MediaAsset = { ...asset, id: s.h.newId(), kind: "managed_upload", storageRef: `assets/${LOCAL.userId}/${contentId}/upload`, retentionPolicy: "keep" };
+    s.h.repository.withTransaction((scope) => scope.mediaAssets.insert(upload));
+    await s.files.writeAtomic(upload.storageRef, BODY);
+    expect(await download(upload.id)).toBe(404);
+    await s.stores.cache.remove(asset.storageRef);
+    expect(await download(asset.id)).toBe(404);
+    await s.stores.cache.writeAtomic(asset.storageRef, BODY);
+    expect((await app.inject({ method: "HEAD", url: `/api/media/${asset.id}/download`, headers: auth })).statusCode).toBe(200);
+    s.trash.trash(LOCAL, contentId);
+    expect(await download(asset.id)).toBe(404);
+  });
+
+  it("is not registered in local mode", async () => {
+    const { s, asset } = await withAsset("platform_cache");
+    const { app, routes } = await s.app("local");
+    expect(routes.map((route) => `${route.method} ${route.url}`)).not.toContain("GET /api/media/:assetId/download");
+    expect((await app.inject({ method: "GET", url: `/api/media/${asset.id}/download`, headers: auth })).statusCode).toBe(404);
+  });
+});
+
+describe("burn products in server mode", () => {
+  it("downloads a product under the Content's title any number of times, and after its removal no longer", async () => {
+    const s = createMediaStack();
+    open.push(s);
+    const contentId = createLocalContent(s.h);
+    s.h.repository.withTransaction((scope) => scope.contents.setCustomTitle(LOCAL.userId, contentId, "第一讲: 导论", 2));
+    const taskId = createTaskOfKind(s.h, "burn", {}, { contentId });
+    s.h.repository.withTransaction((scope) => scope.tasks.setProjection(LOCAL.userId, taskId, "succeeded", 5));
+    const product: MediaAsset = {
+      id: s.h.newId(), userId: LOCAL.userId, contentId, kind: "temporary", taskId, storageRef: `assets/${LOCAL.userId}/${contentId}/burned`,
+      mimeType: "video/x-matroska", sizeBytes: BODY.length, availability: "available", retentionPolicy: "ephemeral", createdAt: 1,
+    };
+    s.h.repository.withTransaction((scope) => scope.mediaAssets.insert(product));
+    await s.files.writeAtomic(product.storageRef, BODY);
+    const { app } = await s.app("server");
+    for (let round = 0; round < 2; round += 1) {
+      const download = await app.inject({ method: "GET", url: `/api/media/${product.id}/download`, headers: auth });
+      expect(download.statusCode).toBe(200);
+      expect(download.headers["content-disposition"]).toBe(`attachment; filename*=UTF-8''${encodeURIComponent("第一讲 导论.mkv")}`);
+      expect(download.rawPayload).toEqual(BODY);
+    }
+    expect(await s.files.stat(product.storageRef)).toEqual({ sizeBytes: BODY.length });
+    // Playback serves uploads and caches only.
+    expect((await app.inject({ method: "GET", url: `/api/media/${product.id}`, headers: auth })).statusCode).toBe(404);
+    expect((await app.inject({ method: "GET", url: `/api/media/${product.id}/download`, headers: { authorization: `Bearer ${BOB_TOKEN}` } })).statusCode).toBe(404);
+    expect((await app.inject({ method: "DELETE", url: `/api/media/${product.id}`, headers: auth })).statusCode).toBe(204);
+    expect((await app.inject({ method: "GET", url: `/api/media/${product.id}/download`, headers: auth })).statusCode).toBe(404);
+  });
+
+  it("never offers another Task's temporary file as a download", async () => {
+    const s = createMediaStack();
+    open.push(s);
+    const contentId = createLocalContent(s.h);
+    const taskId = createTaskOfKind(s.h, "process_content", { autoProofread: false }, { contentId });
+    const scratch: MediaAsset = {
+      id: s.h.newId(), userId: LOCAL.userId, contentId, kind: "temporary", taskId, storageRef: `assets/${LOCAL.userId}/${contentId}/scratch`,
+      mimeType: "video/mp4", sizeBytes: BODY.length, availability: "available", retentionPolicy: "ephemeral", createdAt: 1,
+    };
+    s.h.repository.withTransaction((scope) => scope.mediaAssets.insert(scratch));
+    await s.files.writeAtomic(scratch.storageRef, BODY);
+    const { app } = await s.app("server");
+    expect((await app.inject({ method: "GET", url: `/api/media/${scratch.id}/download`, headers: auth })).statusCode).toBe(404);
+  });
+});
+
+describe("a media transfer whose session lapses", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("is cut off for playback and download alike", async () => {
+    const big = Buffer.alloc(32 * 1024 * 1024, 7);
+    const { s, asset } = await withAsset("platform_cache", { sizeBytes: big.length });
+    await s.stores.cache.writeAtomic(asset.storageRef, big);
+    const session = { revoked: false };
+    const local = new LocalAuthAdapter(LOCAL_TOKEN);
+    const { app } = await buildApp({
+      mode: "server",
+      // Only the session-checking request path is exercised; no sign-in route is called.
+      serverAuth: { service: {} as AuthService, publicOrigin: "https://amber.example" },
+      auth: {
+        authenticate: (request) => local.authenticate(request),
+        authenticateWithSession: (request) => {
+          const principal = local.authenticate(request);
+          return principal === null ? null : { principal, session: { sessionIdHash: "session-hash" } };
+        },
+        isRevoked: () => session.revoked,
+        isSessionValid: () => !session.revoked,
+      },
+      bus: s.h.bus,
+      tasks: s.h.tasks,
+      instanceSettings: s.h.settings,
+      media: s.media,
+      version: "0.0.0-test",
+      log: false,
+    });
+    try {
+      await app.listen({ host: "127.0.0.1", port: 0 });
+      const address = app.server.address();
+      const port = typeof address === "object" && address !== null ? address.port : 0;
+      for (const path of [`/api/media/${asset.id}`, `/api/media/${asset.id}/download`]) {
+        session.revoked = false;
+        vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+        const response = await fetch(`http://127.0.0.1:${port}${path}`, { headers: auth });
+        expect(response.status).toBe(200);
+        const reader = (response.body as ReadableStream<Uint8Array>).getReader();
+        let received = (await reader.read()).value?.length ?? 0;
+        session.revoked = true;
+        vi.advanceTimersByTime(SSE_HEARTBEAT_MS);
+        vi.useRealTimers();
+        let outcome: "complete" | "cut" = "complete";
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            received += value.length;
+          }
+        } catch {
+          outcome = "cut";
+        }
+        expect(outcome, path).toBe("cut");
+        expect(received, path).toBeLessThan(big.length);
+      }
+    } finally {
+      vi.useRealTimers();
+      await app.close();
+    }
   });
 });
 

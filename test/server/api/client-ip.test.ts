@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ClientIpResolver, isLoopbackAddress, isSameMachineRequest, parseTrustedProxyCidrs } from "../../../src/server/api/client-ip.ts";
+import { ClientIpResolver, isLoopbackAddress, isSameMachineRequest, parseTrustedProxyCidr, parseTrustedProxyCidrs } from "../../../src/server/api/client-ip.ts";
 
 describe("ClientIpResolver", () => {
   it("uses the socket peer unless it is a trusted proxy, then the rightmost forwarded hop", () => {
@@ -19,6 +19,20 @@ describe("ClientIpResolver", () => {
       expect(() => new ClientIpResolver([cidr]), cidr).toThrow(/CIDR/);
     }
     expect(parseTrustedProxyCidrs(" 10.0.0.0/8, ,172.16.0.0/12 ")).toEqual(["10.0.0.0/8", "172.16.0.0/12"]);
+  });
+
+  it("trusts proxies only on loopback and private networks", () => {
+    for (const cidr of ["127.0.0.1/32", "127.0.0.0/8", "10.0.0.0/8", "10.20.0.0/16", "172.16.0.0/12", "172.31.1.0/24", "192.168.0.0/16", "192.168.1.10/32", "::1/128", "fc00::/7", "fd12:3456::/48"]) {
+      expect(parseTrustedProxyCidr(cidr), cidr).toMatchObject({ bits: Number(cidr.split("/")[1]) });
+      expect(() => new ClientIpResolver([cidr]), cidr).not.toThrow();
+    }
+    for (const cidr of ["0.0.0.0/0", "::/0", "0.0.0.0/1", "8.8.8.0/24", "1.1.1.1/32", "10.0.0.0/7", "172.16.0.0/11", "172.32.0.0/16", "192.168.0.0/15", "100.64.0.0/10", "169.254.0.0/16", "::/127", "fc00::/6", "fe80::/10", "2001:db8::/32", "::ffff:10.0.0.0/104"]) {
+      expect(() => parseTrustedProxyCidr(cidr), cidr).toThrow(/loopback or private/u);
+      expect(() => new ClientIpResolver([cidr]), cidr).toThrow(/CIDR/u);
+    }
+    for (const cidr of ["10.0.0.0/", "10.0.0.0/8/8", "10.0.0.0/x"]) {
+      expect(() => parseTrustedProxyCidr(cidr), cidr).toThrow(/invalid trusted proxy CIDR/u);
+    }
     expect(parseTrustedProxyCidrs(undefined)).toEqual([]);
   });
 });

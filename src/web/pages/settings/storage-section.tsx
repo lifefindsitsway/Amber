@@ -17,13 +17,11 @@ import { CACHE_MIGRATION_REFRESH_MS } from "../../../shared/defaults.ts";
 import { cacheLocationDtoSchema, type CacheHoldDto, type CacheLocationDto, type CacheLocationPut } from "../../../shared/dto/local-media.ts";
 import { isCacheDirReason, type AppError } from "../../../shared/errors.ts";
 import { COVER_BACKFILL_FAILURE_REASONS, type CoverBackfillJobDto, type CoverBackfillStatusDto } from "../../../shared/dto/cover-backfill.ts";
-import { storageDtoSchema } from "../../../shared/dto/storage.ts";
 import { UPLOAD_RETENTION_POLICIES, type UploadRetentionPolicy } from "../../../shared/enums.ts";
 import { BYTES_PER_GB, formatBytes } from "../../../shared/units.ts";
 import { ApiError } from "../../api/client.ts";
 import { useApi } from "../../api/context.tsx";
 import { queryKeys, useInstanceSettings, useVersion } from "../../api/queries.ts";
-import { useIsServerAdmin } from "../../auth/auth-gate.tsx";
 import { allowCacheDir, openFolder, pickCacheDir, type PickedFile } from "../../desktop/bridge.ts";
 import { burnFileName, burnOutputFormat, burnOutputsKey, deleteBurnProduct, saveBurnProduct, useBurnOutputs } from "../../desktop/burn-outputs.ts";
 import { cacheLocationKey } from "../../desktop/cached-media.ts";
@@ -31,8 +29,9 @@ import { useDesktop } from "../../desktop/use-desktop.ts";
 import { formatDateTime } from "../../format.ts";
 import { appErrorOf } from "../../components/confirm-dialog.tsx";
 import { ErrorView } from "../../components/error-view.tsx";
-import { Button } from "../../ui/button.tsx";
+import { Button, buttonClass } from "../../ui/button.tsx";
 import { Loading, SkeletonRows } from "../../ui/feedback.tsx";
+import { Modal } from "../../ui/modal.tsx";
 import { NativeSelect } from "../../ui/native-select.tsx";
 import { Callout, InlineNote, NOTE_TEXT_CLASS } from "../../ui/notice.tsx";
 import { TextInput } from "../../ui/text-field.tsx";
@@ -47,50 +46,32 @@ const DISK_FIELDS = ["maxDataGB", "lowWaterFreeGB", "lowWaterFreeRatio"] as cons
 type NumericField = (typeof CONCURRENCY_FIELDS)[number] | (typeof DISK_FIELDS)[number];
 
 /**
- * `/settings/storage`: the instance parameters where they live in local
- * mode (the local user is admin). Server mode keeps instance parameters in the admin area,
- * pointed to for administrators only, and shows each user their own storage.
- * The desktop client also owns the cache directory, lists burn products
- * not yet saved and offers the credential reset, which server mode keeps in
- * the admin area.
+ * `/settings/storage`: the instance parameters (the single user of either run mode is the
+ * administrator), the covers, the media cache directory and the subtitled video exports. A
+ * local instance outside the client shows neither of the last two, since saving and managing
+ * those files there takes the shell.
  */
 export function StorageSection() {
   const { t } = useTranslation();
   const version = useVersion();
-  const admin = useIsServerAdmin();
   const server = version.data?.mode === "server";
   const desktop = useDesktop();
   return (
     <div>
-      {server ? (
-        <>
-          {admin ? <p className={`mb-4 ${NOTE_TEXT_CLASS}`}>{t("settings.storage.serverHint")}</p> : null}
-          <MyStorageBlock />
-        </>
-      ) : (
-        <>
-          <p className={`mb-4 ${NOTE_TEXT_CLASS}`}>{t("settings.storage.intro")}</p>
-          {version.isPending ? <Loading /> : <InstanceSettingsEditor lowWaterHint localCache />}
-        </>
-      )}
+      <p className={`mb-4 ${NOTE_TEXT_CLASS}`}>{t("settings.storage.intro")}</p>
+      {version.isPending ? <Loading /> : <InstanceSettingsEditor />}
       <CoverBackfillBlock />
-      {desktop ? (
-        <>
-          <CacheLocationBlock />
-          <BurnOutputsBlock />
-        </>
-      ) : null}
+      {desktop || server ? <CacheLocationBlock desktop={desktop} /> : null}
+      {desktop || server ? <BurnOutputsBlock desktop={desktop} /> : null}
     </div>
   );
 }
 
 /**
- * The instance parameters editor (admin only; others see why it is unavailable).
- * `lowWaterHint` offers to drop the old free-ratio default, where the media cache lives;
- * `localCache` explains the disk settings for an instance that also has a media cache
- * directory, which server mode does not.
+ * The instance parameters editor (admin only; others see why it is unavailable), with the offer
+ * to drop the old free-ratio default.
  */
-export function InstanceSettingsEditor({ lowWaterHint = false, localCache = false }: { lowWaterHint?: boolean; localCache?: boolean } = {}) {
+function InstanceSettingsEditor() {
   const { t } = useTranslation();
   const instance = useInstanceSettings();
   return (
@@ -110,8 +91,8 @@ export function InstanceSettingsEditor({ lowWaterHint = false, localCache = fals
             title={t("settings.storage.diskTitle")}
             fields={DISK_FIELDS}
             retention
-            {...(lowWaterHint ? { notice: <LowWaterRatioHint settings={instance.data} /> } : {})}
-            footer={<DiskExplainer localCache={localCache} />}
+            notice={<LowWaterRatioHint settings={instance.data} />}
+            footer={<DiskExplainer />}
           />
         </>
       )}
@@ -276,13 +257,14 @@ function InstanceBlock(props: {
 
 /**
  * Below the disk fields: what the data and cache directories hold (the data directory cap
- * leaves the cache directory out), then how the two free-space settings combine into the floor
- * each volume keeps. Only an instance with a media cache directory mentions it.
+ * leaves the cache directory out in both run modes), then how the two free-space settings
+ * combine into the floor each volume keeps. Both run modes can move the cache directory to
+ * another volume, so the floor is a per-volume one in both.
  */
-function DiskExplainer({ localCache }: { localCache: boolean }) {
+function DiskExplainer() {
   const { t } = useTranslation();
-  const directories = localCache ? t("settings.storage.diskExplainer.directoriesLocal") : t("settings.storage.diskExplainer.directoriesServer");
-  const effect = localCache ? t("settings.storage.diskExplainer.effectLocal") : t("settings.storage.diskExplainer.effectServer");
+  const directories = t("settings.storage.diskExplainer.directories");
+  const effect = t("settings.storage.diskExplainer.effect");
   return (
     <div className={`mb-5 space-y-1 ${NOTE_TEXT_CLASS}`} data-testid="disk-explainer">
       <p>{directories}</p>
@@ -356,47 +338,6 @@ function LowWaterRatioHint({ settings }: { settings: InstanceSettingsDto }) {
       <p>{t("settings.storage.lowWaterHint.text", { gb })}</p>
       <RequestError error={apply.error} />
     </Callout>
-  );
-}
-
-/** Server mode: the caller's uploads against their limit, or against the shared pool when there is none. */
-function MyStorageBlock() {
-  const { t } = useTranslation();
-  const client = useApi();
-  const storage = useQuery({ queryKey: ["storage"], queryFn: () => client.get("/api/storage", storageDtoSchema) });
-  const data = storage.data;
-  const limitBytes = data?.storageLimitGB === undefined ? undefined : data.storageLimitGB * BYTES_PER_GB;
-  return (
-    <SettingsBlock title={t("settings.storage.mine.title")}>
-      {storage.isPending ? <Loading /> : null}
-      <RequestError error={storage.error} />
-      {data === undefined ? null : limitBytes === undefined ? (
-        <p className="text-sm" data-testid="my-storage">
-          {t("settings.storage.mine.unlimited", { used: formatBytes(data.usedBytes) })}
-        </p>
-      ) : (
-        <div data-testid="my-storage">
-          <p className="mb-2 text-sm">
-            {t("settings.storage.mine.limited", {
-              used: formatBytes(data.usedBytes),
-              limit: `${data.storageLimitGB} GB`,
-              remaining: formatBytes(limitBytes - data.usedBytes),
-            })}
-          </p>
-          <div
-            role="progressbar"
-            aria-label={t("settings.storage.mine.title")}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={Math.min(100, Math.round((data.usedBytes / limitBytes) * 100))}
-            className="h-2 overflow-hidden rounded-full bg-sunken"
-          >
-            <div className="h-full bg-accent" style={{ width: `${Math.min(100, (data.usedBytes / limitBytes) * 100)}%` }} />
-          </div>
-        </div>
-      )}
-      <p className={`mt-2 ${NOTE_TEXT_CLASS}`}>{t("settings.storage.mine.hint")}</p>
-    </SettingsBlock>
   );
 }
 
@@ -700,16 +641,19 @@ function CacheHolds({ holds }: { holds: readonly CacheHoldDto[] }) {
   );
 }
 
-/** Where the user moves the cache to: a picked folder or back to the data directory. */
-type CacheTarget = { kind: "move"; picked: PickedFile } | { kind: "default" };
+/** Where the user moves the cache to: a picked folder, a folder typed on the server, or back to the data directory. */
+type CacheTarget = { kind: "move"; picked: PickedFile } | { kind: "folder"; folder: string } | { kind: "default" };
 
 /**
- * Desktop client: the cache directory of platform videos and audio.
- * Choosing a folder or the default starts the move at once; it copies every cached file,
- * and while it runs the page polls and the controls are locked. When it ends, the `localPath` of every
- * Content the page may hold points at the old root, so the Content queries are re-read.
+ * The cache directory of platform videos and audio, its usage and the pending replacements.
+ * Only the desktop client opens, moves or resets it: choosing a folder or the default starts
+ * the move at once; it copies every cached file, and while it runs the page polls and the
+ * controls are locked. When it ends, the `localPath` of every Content the page may hold points
+ * at the old root, so the Content queries are re-read. A browser cannot pick or open a folder
+ * on the server, so server mode has no 「打开文件夹」 and its 「更改位置」 asks for the folder's
+ * path instead of opening the shell's dialog.
  */
-function CacheLocationBlock() {
+function CacheLocationBlock({ desktop }: { desktop: boolean }) {
   const { t } = useTranslation();
   const client = useApi();
   const queryClient = useQueryClient();
@@ -734,7 +678,8 @@ function CacheLocationBlock() {
     mutationFn: async (next: CacheTarget) => {
       // The shell creates the directory and admits it to the asset scope only for the folder the user picked.
       if (next.kind === "move") await allowCacheDir(next.picked.grant);
-      const body: CacheLocationPut = next.kind === "move" ? { path: next.picked.path, grant: next.picked.grant } : { useDefault: true };
+      const body: CacheLocationPut =
+        next.kind === "move" ? { path: next.picked.path, grant: next.picked.grant } : next.kind === "folder" ? { folder: next.folder } : { useDefault: true };
       return client.put("/api/media/cache-location", cacheLocationDtoSchema, { body });
     },
     onSuccess: (next) => {
@@ -749,10 +694,12 @@ function CacheLocationBlock() {
       if (picked !== null) change.mutate({ kind: "move", picked });
     },
   });
+  const [askingFolder, setAskingFolder] = useState(false);
   const locked = busy || choose.isPending || change.isPending;
-  const failure = choose.error ?? open.error ?? change.error;
+  // While the server folder dialog is open it shows the refusal itself.
+  const failure = choose.error ?? open.error ?? (askingFolder ? null : change.error);
   return (
-    <SettingsBlock title={t("settings.storage.cache.title")} intro={t("settings.storage.cache.intro")}>
+    <SettingsBlock title={t("settings.storage.cache.title")} intro={desktop ? t("settings.storage.cache.intro") : t("settings.storage.cache.introServer")}>
       {location.isPending ? <Loading /> : null}
       <RequestError error={location.error} />
       {data === undefined ? null : (
@@ -766,7 +713,7 @@ function CacheLocationBlock() {
           </p>
           {data.available ? null : (
             <Callout tone="error" className="mt-2" title={t("settings.storage.cache.unavailable")} testId="cache-unavailable">
-              {t("settings.storage.cache.unavailableHint")}
+              {desktop ? t("settings.storage.cache.unavailableHint") : t("settings.storage.cache.unavailableHintServer")}
             </Callout>
           )}
           {data.holds.length === 0 ? null : <CacheHolds holds={data.holds} />}
@@ -791,14 +738,28 @@ function CacheLocationBlock() {
             </div>
           ) : null}
           <div className="mt-3 flex flex-wrap gap-2">
-            <Button size="sm" disabled={!data.available || locked || open.isPending} onClick={() => open.mutate(data.path)}>
-              {t("settings.storage.cache.openFolder")}
-            </Button>
-            <Button size="sm" disabled={locked} onClick={() => choose.mutate()}>
+            {desktop ? (
+              <Button size="sm" disabled={!data.available || locked || open.isPending} onClick={() => open.mutate(data.path)}>
+                {t("settings.storage.cache.openFolder")}
+              </Button>
+            ) : null}
+            <Button
+              size="sm"
+              disabled={locked}
+              onClick={() => {
+                if (desktop) {
+                  choose.mutate();
+                } else {
+                  change.reset();
+                  setAskingFolder(true);
+                }
+              }}
+              data-testid="cache-change"
+            >
               {t("settings.storage.cache.change")}
             </Button>
             {data.isDefault ? null : (
-              <Button size="sm" disabled={locked} onClick={() => change.mutate({ kind: "default" })}>
+              <Button size="sm" disabled={locked} onClick={() => change.mutate({ kind: "default" })} data-testid="cache-restore-default">
                 {t("settings.storage.cache.restoreDefault")}
               </Button>
             )}
@@ -810,12 +771,73 @@ function CacheLocationBlock() {
           <ErrorView error={cacheDirFailure(failure, t)} />
         </div>
       )}
+      {askingFolder ? (
+        <ServerFolderDialog
+          pending={change.isPending}
+          error={change.error}
+          onCancel={() => setAskingFolder(false)}
+          onSubmit={(folder) => change.mutate({ kind: "folder", folder }, { onSuccess: () => setAskingFolder(false) })}
+        />
+      ) : null}
     </SettingsBlock>
   );
 }
 
-/** Desktop client: burn products waiting in the data directory, to save elsewhere or delete. */
-function BurnOutputsBlock() {
+/** Server mode's 「更改位置」: the folder on the server, typed as an absolute path; the server checks it. */
+function ServerFolderDialog(props: { pending: boolean; error: Error | null; onCancel: () => void; onSubmit: (folder: string) => void }) {
+  const { t } = useTranslation();
+  const [folder, setFolder] = useState("");
+  const value = folder.trim();
+  const submit = () => {
+    if (value !== "" && !props.pending) props.onSubmit(value);
+  };
+  return (
+    <Modal
+      open
+      onOpenChange={(open) => {
+        if (!open) props.onCancel();
+      }}
+      title={t("settings.storage.cache.changeServer.title")}
+      description={t("settings.storage.cache.changeServer.intro")}
+      testId="cache-folder-dialog"
+      footer={
+        <>
+          <Button onClick={props.onCancel}>{t("common.action.cancel")}</Button>
+          <Button variant="primary" disabled={value === "" || props.pending} onClick={submit} data-testid="cache-folder-submit">
+            {t("settings.storage.cache.change")}
+          </Button>
+        </>
+      }
+    >
+      <Field label={t("settings.storage.cache.changeServer.folder")} htmlFor="cache-folder">
+        <TextInput
+          id="cache-folder"
+          className="w-full font-mono"
+          placeholder={t("settings.storage.cache.changeServer.placeholder")}
+          value={folder}
+          spellCheck={false}
+          autoComplete="off"
+          invalid={props.error !== null}
+          onChange={(event) => setFolder(event.target.value)}
+          onEnter={submit}
+          data-testid="cache-folder-input"
+        />
+      </Field>
+      {props.error === null ? null : (
+        <div className="mt-2">
+          <ErrorView error={cacheDirFailure(props.error, t)} />
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+/**
+ * Burn products in the data directory. The desktop client saves one elsewhere through the shell
+ * and then deletes the copy; a browser cannot tell whether a download finished, so server mode
+ * downloads through a plain link and keeps the product until the user deletes it.
+ */
+function BurnOutputsBlock({ desktop }: { desktop: boolean }) {
   const { t, i18n } = useTranslation();
   const client = useApi();
   const queryClient = useQueryClient();
@@ -838,10 +860,15 @@ function BurnOutputsBlock() {
   useAutoDismiss(notice, () => setNotice(undefined));
   const items = outputs.data ?? [];
   return (
-    <SettingsBlock title={t("settings.storage.burnOutputs.title")} intro={t("settings.storage.burnOutputs.intro")}>
+    <SettingsBlock
+      title={desktop ? t("settings.storage.burnOutputs.title") : t("settings.storage.burnOutputs.titleServer")}
+      intro={desktop ? t("settings.storage.burnOutputs.intro") : t("settings.storage.burnOutputs.introServer")}
+    >
       {outputs.isPending ? <SkeletonRows count={2} rowHeight={28} /> : null}
       <RequestError error={outputs.error} />
-      {outputs.data !== undefined && items.length === 0 ? <InlineNote>{t("settings.storage.burnOutputs.empty")}</InlineNote> : null}
+      {outputs.data !== undefined && items.length === 0 ? (
+        <InlineNote>{desktop ? t("settings.storage.burnOutputs.empty") : t("settings.storage.burnOutputs.emptyServer")}</InlineNote>
+      ) : null}
       {items.length === 0 ? null : (
         <ul className="flex flex-col divide-y divide-line" data-testid="burn-outputs">
           {items.map((item) => {
@@ -857,9 +884,21 @@ function BurnOutputsBlock() {
                 )}
                 <span className="text-xs text-muted">{formatBytes(item.sizeBytes)}</span>
                 <span className="text-xs text-muted">{formatDateTime(item.createdAt, i18n.language)}</span>
-                <Button size="sm" disabled={save.isPending || remove.isPending} onClick={() => save.mutate({ assetId: item.assetId, title, mimeType: item.mimeType })}>
-                  {t("settings.storage.burnOutputs.saveAs")}
-                </Button>
+                {desktop ? (
+                  <Button size="sm" disabled={save.isPending || remove.isPending} onClick={() => save.mutate({ assetId: item.assetId, title, mimeType: item.mimeType })}>
+                    {t("settings.storage.burnOutputs.saveAs")}
+                  </Button>
+                ) : (
+                  // A plain link: the browser saves the file itself, outside the page.
+                  <a
+                    href={client.url(`/api/media/${encodeURIComponent(item.assetId)}/download`)}
+                    download={burnFileName(title, item.mimeType)}
+                    className={buttonClass("secondary", "sm")}
+                    data-testid="burn-output-download"
+                  >
+                    {t("settings.storage.burnOutputs.download")}
+                  </a>
+                )}
                 <ConfirmButton
                   label={t("common.action.delete")}
                   destructive

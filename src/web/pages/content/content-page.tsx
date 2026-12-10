@@ -21,6 +21,7 @@ import {
   Pin,
   Save,
   Trash2,
+  UserRound,
   X,
 } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
@@ -49,15 +50,16 @@ import { useMainWidth, useWindowWidth } from "../../layout-width.tsx";
 import { hasOnlinePlayer, playerSourceOf } from "../../player/capabilities.ts";
 import { saveCachedCopy } from "../../desktop/cached-media.ts";
 import { useDesktop } from "../../desktop/use-desktop.ts";
-import { allPlayableCaches, cacheHeight, isAudioOnly, playableCache, playableVideoCaches, qualityLabel, useCacheReader, usePlaybackMedia, type CacheReader, type LocalAsset } from "../../player/media-url.ts";
+import { allPlayableCaches, cacheHeight, isAudioOnly, mediaDownloadUrl, playableCache, playableVideoCaches, qualityLabel, useCacheReader, usePlaybackMedia, type CacheReader } from "../../player/media-url.ts";
 import { useListLoopEntry, useLoopCollectionChoice, usePlaylistAdvance, type AdvanceResult, type LoopCollectionChoice } from "../../player/list-loop.ts";
 import { PlayerController, PlayerControllerProvider, usePlayerCapabilities } from "../../player/player-controller.tsx";
 import { PlayerView, type ActivePlayer } from "../../player/player-view.tsx";
 import { ResumeNotice } from "../../player/resume-notice.tsx";
 import { rememberedPosition, usePlaybackResume } from "../../player/use-playback-resume.ts";
 import type { SubtitleTrackModel } from "../../player/subtitle-overlay.tsx";
+import type { StreamSession, StreamSessionMemory } from "../../player/stream-player.tsx";
 import { HighlightsBelowPlayer, Timeline } from "../../player/timeline.tsx";
-import { Button, FOCUS_RING } from "../../ui/button.tsx";
+import { Button, buttonClass, FOCUS_RING } from "../../ui/button.tsx";
 import { EmptyState, Loading } from "../../ui/feedback.tsx";
 import { Callout, TEXT_ACTION_CLASS } from "../../ui/notice.tsx";
 import { Splitter } from "../../ui/splitter.tsx";
@@ -213,10 +215,12 @@ function ContentLayout(props: { content: ContentDetailDto }) {
   );
 }
 
-/** Local playback state shared by the toolbar and the player (desktop client). */
+/** Local playback state shared by the toolbar and the player (the desktop client and the server mode). */
 interface PlaybackControls {
   /** Play the cached copy instead of the platform iframe. */
   preferLocal: boolean;
+  /** The user picked 「在线」, so a relayed stream no longer plays its cached copy first. */
+  preferOnline: boolean;
   /** Undefined where there is no cached copy to switch to. */
   playLocal?: () => void;
   /** The cached copy to switch to has no picture (only an audio cache exists). */
@@ -225,6 +229,8 @@ interface PlaybackControls {
   playOnline: () => void;
   /** Bumped by `playOnline`, so the player forgets an earlier iframe failure. */
   onlineAttempt: number;
+  /** The relayed stream's play session, kept while the cached copy plays instead. */
+  streamMemory: StreamSessionMemory;
   /** The player actually on screen, as the player reports it. */
   active: ActivePlayer;
   /** Start the local player at once: the page was reached by the list loop. */
@@ -303,13 +309,16 @@ function Columns(props: { subtitleEditRequest: number; onPlayingCache: (assetId:
   const [preferLocal, setPreferLocal] = useState(entry.autoplayLocal);
   const [autoplayLocal, setAutoplayLocal] = useState(entry.autoplayLocal);
   const [onlineAttempt, setOnlineAttempt] = useState(0);
+  const streamMemory = useRef<StreamSession | undefined>(undefined);
+  // A relayed stream plays its cached copy first, as long as the user has not picked 「在线」.
+  const [preferOnline, setPreferOnline] = useState(false);
   const [active, setActive] = useState<ActivePlayer>("none");
   const [caching, setCaching] = useState(false);
   const [cacheTaskId, setCacheTaskId] = useState<string | undefined>(undefined);
   const [audioInstead, setAudioInstead] = useState(false);
   // Every platform Content can be cached, whether or not its platform has an online player.
   const platform = content.source.kind !== "local";
-  // The desktop client plays the caches it keeps; the server mode streams video caches (from content packs).
+  // The desktop client plays the caches it keeps; the server mode streams the ones the server keeps.
   const reader = useCacheReader();
   const cache = playableCache(content, reader);
   const cached = cache !== undefined;
@@ -330,7 +339,9 @@ function Columns(props: { subtitleEditRequest: number; onPlayingCache: (assetId:
     // The set of qualities is what matters, not the identity of the list.
   }, [selectedQuality, qualityKey]);
   const dismissedKey = cacheDismissedStorageKey(content.id);
-  const unfinishedCache = useUnfinishedCacheTask(content.id, desktop && platform);
+  // The desktop client and the server mode both cache; a plain browser on a local backend has no player for a cache.
+  const canCache = reader !== "none" && platform;
+  const unfinishedCache = useUnfinishedCacheTask(content.id, canCache);
   const restored = useRef(false);
   // A reload brings back the card of a cache Task still running, once: from then on the card
   // lives until the Task succeeds or the user closes it, not as long as the query says so.
@@ -346,20 +357,30 @@ function Columns(props: { subtitleEditRequest: number; onPlayingCache: (assetId:
   }, [unfinishedCache.data, dismissedKey]);
   const playback: PlaybackControls = {
     preferLocal: preferLocal && cached,
-    ...(reader !== "none" && platform && cached ? { playLocal: () => setPreferLocal(true) } : {}),
+    preferOnline,
+    ...(reader !== "none" && platform && cached
+      ? {
+          playLocal: () => {
+            setPreferLocal(true);
+            setPreferOnline(false);
+          },
+        }
+      : {}),
     cacheAudioOnly: cache?.audioOnly === true,
     playOnline: () => {
       setPreferLocal(false);
+      setPreferOnline(true);
       setAutoplayLocal(false);
       setOnlineAttempt((attempt) => attempt + 1);
     },
     onlineAttempt,
+    streamMemory,
     active,
     setActive,
     autoplayLocal,
     advance,
     loopCollection,
-    ...(desktop && platform ? { openCache: () => setCaching(true) } : {}),
+    ...(canCache ? { openCache: () => setCaching(true) } : {}),
     ...(cacheTaskId === undefined ? {} : { cacheTaskId }),
     cacheSucceeded: (detail) => {
       removeStorage(dismissedKey);
@@ -398,7 +419,10 @@ function Columns(props: { subtitleEditRequest: number; onPlayingCache: (assetId:
     setPlayerHidden(false);
     setMiddleCollapsed(false);
     setSingleView("middle");
-    if (canPlayCache) setPreferLocal(true);
+    if (canPlayCache) {
+      setPreferLocal(true);
+      setPreferOnline(false);
+    }
     // Only a new request acts; the cache state is read as it is at that moment.
   }, [props.subtitleEditRequest]);
   useEffect(() => {
@@ -436,7 +460,6 @@ function Columns(props: { subtitleEditRequest: number; onPlayingCache: (assetId:
 
   const toolbar = (
     <Toolbar
-      desktop={desktop}
       playback={playback}
       playerHidden={playerHidden}
       onTogglePlayer={() => setPlayerHidden(!playerHidden)}
@@ -596,7 +619,6 @@ interface ToolbarItem {
 }
 
 function Toolbar(props: {
-  desktop: boolean;
   playback: PlaybackControls;
   playerHidden: boolean;
   onTogglePlayer: () => void;
@@ -682,7 +704,7 @@ function Toolbar(props: {
       />
     ),
   });
-  if (props.desktop && saveCache.caches.length > 0) {
+  if (saveCache.caches.length > 0) {
     items.push({ key: "save-cache", inline: <SaveCacheButton save={saveCache} />, menu: <SaveCacheMenu save={saveCache} /> });
   }
   items.push({
@@ -825,64 +847,98 @@ function PlayerModeMenu(props: { playback: PlaybackControls }) {
 }
 
 /**
- * 「另存为」 (desktop client): copies an available platform cache out of the
- * cache directory. With several caches a menu names each file, a video with its quality; cancelling the
- * save dialog says nothing. Owned by the toolbar, so its outcome stays visible while the button
- * sits in the "⋯" menu.
+ * 「另存为」 (desktop client): copies an available platform cache out of the cache directory.
+ * The server mode has the same control in the same place as 「下载」: the browser downloads the
+ * file the server keeps, under its own name. With several caches a menu names each file, a
+ * video with its quality; cancelling the save dialog says nothing. Owned by the toolbar, so its
+ * outcome stays visible while the button sits in the "⋯" menu.
  */
 function useSaveCache() {
   const { t } = useTranslation();
   const client = useApi();
+  const reader = useCacheReader();
   const { content } = useContentPage();
-  const caches = allPlayableCaches(content);
+  const caches: MediaAssetDto[] = reader === "none" ? [] : allPlayableCaches(content, reader);
+  const download = reader === "server";
   const mutation = useMutation({
-    mutationFn: (asset: LocalAsset) => saveCachedCopy(client, asset.id, asset.displayName ?? fileNameOf(asset.localPath)),
+    mutationFn: (asset: MediaAssetDto) => saveCachedCopy(client, asset.id, cacheNameOf(asset) ?? asset.id),
   });
-  const label = (asset: LocalAsset): string => {
-    const name = asset.displayName ?? fileNameOf(asset.localPath);
-    return isAudioOnly(asset) ? t("contentView.saveCache.audio", { name }) : t("contentView.saveCache.video", { name, quality: qualityLabel(cacheHeight(asset), t) });
+  const label = (asset: MediaAssetDto): string => {
+    const name = cacheNameOf(asset);
+    if (isAudioOnly(asset)) return name === undefined ? t("contentView.cache.audioLabel") : t("contentView.saveCache.audio", { name });
+    const quality = qualityLabel(cacheHeight(asset), t);
+    return name === undefined ? quality : t("contentView.saveCache.video", { name, quality });
   };
-  return { caches, mutation, label };
+  return {
+    caches,
+    mutation,
+    label,
+    /** The server mode's 「下载」: a link the browser downloads, instead of the desktop save dialog. */
+    href: download ? (asset: MediaAssetDto) => mediaDownloadUrl(asset.id, client) : undefined,
+    title: download ? t("contentView.toolbar.download") : t("contentView.toolbar.saveCache"),
+    menuLabel: download ? t("contentView.saveCache.downloadMenu") : t("contentView.saveCache.menu"),
+    /** The usual download arrow where the browser downloads; the desktop keeps its save icon. */
+    Icon: download ? Download : Save,
+  };
 }
 
 type SaveCache = ReturnType<typeof useSaveCache>;
 
+/** The file name a cache is listed under: its own name, else the last part of its local path. */
+function cacheNameOf(asset: MediaAssetDto): string | undefined {
+  return asset.displayName ?? (asset.localPath === undefined ? undefined : fileNameOf(asset.localPath));
+}
+
+const CACHE_MENU_ITEM = "block cursor-pointer truncate rounded px-2 py-1.5 outline-none data-highlighted:bg-sunken";
+
+/** One cache in the 「另存为」 / 「下载」 list: saves it, or is the download link itself. */
+function SaveCacheItem(props: { save: SaveCache; asset: MediaAssetDto; testId: string }) {
+  const { save, asset } = props;
+  if (save.href !== undefined) {
+    return (
+      <DropdownMenu.Item asChild className={CACHE_MENU_ITEM}>
+        <a href={save.href(asset)} download data-testid={props.testId}>
+          {save.label(asset)}
+        </a>
+      </DropdownMenu.Item>
+    );
+  }
+  return (
+    <DropdownMenu.Item className={CACHE_MENU_ITEM} onSelect={() => save.mutation.mutate(asset)} data-testid={props.testId}>
+      {save.label(asset)}
+    </DropdownMenu.Item>
+  );
+}
+
 function SaveCacheButton(props: { save: SaveCache }) {
-  const { t } = useTranslation();
-  const { caches, mutation, label } = props.save;
+  const { save } = props;
+  const { caches, mutation, label } = save;
   const only = caches.length === 1 ? caches[0] : undefined;
   if (only !== undefined) {
-    return (
+    return save.href === undefined ? (
       <Button size="sm" variant="ghost" disabled={mutation.isPending} title={label(only)} onClick={() => mutation.mutate(only)} data-testid="save-cache">
-        <Save size={14} />
-        {t("contentView.toolbar.saveCache")}
+        <save.Icon size={14} />
+        {save.title}
       </Button>
+    ) : (
+      <a className={buttonClass("ghost", "sm")} href={save.href(only)} download title={label(only)} data-testid="save-cache">
+        <save.Icon size={14} />
+        {save.title}
+      </a>
     );
   }
   return (
     <DropdownMenu.Root>
       <DropdownMenu.Trigger asChild>
         <Button size="sm" variant="ghost" disabled={mutation.isPending} data-testid="save-cache">
-          <Save size={14} />
-          {t("contentView.toolbar.saveCache")}
+          <save.Icon size={14} />
+          {save.title}
         </Button>
       </DropdownMenu.Trigger>
       <DropdownMenu.Portal>
-        <DropdownMenu.Content
-          align="start"
-          sideOffset={4}
-          aria-label={t("contentView.saveCache.menu")}
-          className="z-50 max-w-96 min-w-48 rounded-md border border-line bg-surface p-1 text-sm shadow-lg"
-        >
+        <DropdownMenu.Content align="start" sideOffset={4} aria-label={save.menuLabel} className="z-50 max-w-96 min-w-48 rounded-md border border-line bg-surface p-1 text-sm shadow-lg">
           {caches.map((asset) => (
-            <DropdownMenu.Item
-              key={asset.id}
-              className="cursor-pointer truncate rounded px-2 py-1.5 outline-none data-highlighted:bg-sunken"
-              onSelect={() => mutation.mutate(asset)}
-              data-testid={`save-cache-${asset.id}`}
-            >
-              {label(asset)}
-            </DropdownMenu.Item>
+            <SaveCacheItem key={asset.id} save={save} asset={asset} testId={`save-cache-${asset.id}`} />
           ))}
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
@@ -890,46 +946,39 @@ function SaveCacheButton(props: { save: SaveCache }) {
   );
 }
 
-/** 「另存为」 inside the "⋯" menu: one cache is a plain entry, several open a submenu naming each file. */
+/** 「另存为」 / 「下载」 inside the "⋯" menu: one cache is a plain entry, several open a submenu naming each file. */
 function SaveCacheMenu(props: { save: SaveCache }) {
-  const { t } = useTranslation();
-  const { caches, mutation, label } = props.save;
+  const { save } = props;
+  const { caches, mutation, label } = save;
   const only = caches.length === 1 ? caches[0] : undefined;
-  if (only !== undefined) {
+  if (only !== undefined && save.href !== undefined) {
     return (
-      <MenuAction
-        testId="save-cache"
-        icon={<Save size={14} />}
-        label={t("contentView.toolbar.saveCache")}
-        detail={label(only)}
-        {...(mutation.isPending ? {} : { onSelect: () => mutation.mutate(only) })}
-      />
+      <DropdownMenu.Item asChild className={MENU_ITEM}>
+        <a href={save.href(only)} download data-testid="overflow-save-cache">
+          <span className="mt-0.5 shrink-0" aria-hidden="true">
+            <save.Icon size={14} />
+          </span>
+          <MenuLabel label={save.title} note={label(only)} />
+        </a>
+      </DropdownMenu.Item>
     );
+  }
+  if (only !== undefined) {
+    return <MenuAction testId="save-cache" icon={<save.Icon size={14} />} label={save.title} detail={label(only)} {...(mutation.isPending ? {} : { onSelect: () => mutation.mutate(only) })} />;
   }
   return (
     <DropdownMenu.Sub>
       <DropdownMenu.SubTrigger className={MENU_ITEM} disabled={mutation.isPending} data-testid="overflow-save-cache">
         <span className="mt-0.5 shrink-0" aria-hidden="true">
-          <Save size={14} />
+          <save.Icon size={14} />
         </span>
-        <span className="flex-1">{t("contentView.toolbar.saveCache")}</span>
+        <span className="flex-1">{save.title}</span>
         <ChevronRight size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
       </DropdownMenu.SubTrigger>
       <DropdownMenu.Portal>
-        <DropdownMenu.SubContent
-          sideOffset={4}
-          aria-label={t("contentView.saveCache.menu")}
-          className="z-50 max-w-96 min-w-48 rounded-md border border-line bg-surface p-1 text-sm shadow-lg"
-        >
+        <DropdownMenu.SubContent sideOffset={4} aria-label={save.menuLabel} className="z-50 max-w-96 min-w-48 rounded-md border border-line bg-surface p-1 text-sm shadow-lg">
           {caches.map((asset) => (
-            <DropdownMenu.Item
-              key={asset.id}
-              className="cursor-pointer truncate rounded px-2 py-1.5 outline-none data-highlighted:bg-sunken"
-              onSelect={() => mutation.mutate(asset)}
-              data-testid={`overflow-save-cache-${asset.id}`}
-            >
-              {label(asset)}
-            </DropdownMenu.Item>
+            <SaveCacheItem key={asset.id} save={save} asset={asset} testId={`overflow-save-cache-${asset.id}`} />
           ))}
         </DropdownMenu.SubContent>
       </DropdownMenu.Portal>
@@ -972,14 +1021,13 @@ function fileNameOf(path: string): string {
 
 /** Why 「本地缓存」 cannot be chosen: no cache yet, or no way to read one in this run. */
 function localUnavailableHint(reader: CacheReader, t: TFunction): string {
-  if (reader === "desktop") return t("contentView.player.notCached");
-  return reader === "server" ? t("contentView.player.notCachedServer") : t("contentView.player.clientOnly");
+  return reader === "none" ? t("contentView.player.clientOnly") : t("contentView.player.notCached");
 }
 
 /**
  * 「在线 | 本地缓存」: the pressed half is the player actually on screen, so
  * it also follows an iframe failure that fell back to the cache. 「本地缓存」 needs a cached
- * copy this run can play (the desktop client's files, or a video cache the server streams)
+ * copy this run can play (the desktop client's files, or a cache the server streams)
  * and says what is missing; with only an audio cache it reads 「本地缓存（仅音频）」.
  */
 function PlayerModeSwitch(props: { playback: PlaybackControls }) {
@@ -1116,6 +1164,7 @@ function MiddleColumn(props: {
   useEffect(() => onPlayingCache(playingCacheId), [onPlayingCache, playingCacheId]);
   useAutoDismiss(playback.qualityNotice, playback.dismissQualityNotice);
   const capabilities = usePlayerCapabilities();
+  const serverMode = useApi().mode === "server";
   const chapters = useChapters(content.id);
   const highlights = useHighlights(content.id);
   const chapterList = chapters.data?.current?.chapters ?? [];
@@ -1132,7 +1181,10 @@ function MiddleColumn(props: {
           <PlayerView
             source={source}
             preferLocal={playback.preferLocal}
+            preferOnline={playback.preferOnline}
+            streamContent={content}
             onlineAttempt={playback.onlineAttempt}
+            streamMemory={playback.streamMemory}
             onActiveChange={playback.setActive}
             {...(local.src === undefined ? {} : { localSrc: local.src })}
             localAudioOnly={local.audioOnly}
@@ -1149,13 +1201,13 @@ function MiddleColumn(props: {
             ratioScope={ratioScope}
             renderBelow={(active) =>
               // The local player draws chapters into its seek bar; only the highlight band stays below it.
-              active === "local" ? (
+              active === "local" || active === "stream" ? (
                 <HighlightsBelowPlayer durationMs={content.durationMs} chapters={chapterList} highlights={shownHighlights} />
               ) : (
                 <>
                   {source.kind === "bilibili" && capabilities.timeTracking === "unsupported" ? (
                     <p className="mt-1 text-note text-muted" data-testid="bili-hint">
-                      {t("contentView.player.trackingUnavailable")}
+                      {serverMode ? t("contentView.player.trackingUnavailableServer") : t("contentView.player.trackingUnavailable")}
                     </p>
                   ) : null}
                   <Timeline durationMs={content.durationMs} chapters={chapterList} highlights={shownHighlights} />
@@ -1244,6 +1296,7 @@ function TitleRow(props: { content: ContentDetailDto }) {
       </div>
       <RenameContentDialog contentId={renaming ? content.id : undefined} onOpenChange={setRenaming} />
       <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
+        <ChannelTitle content={content} />
         <span className="rounded bg-sunken px-1.5 py-0.5">{t(`common.source.${content.source.kind}`)}</span>
         {content.publishedAt === undefined ? null : (
           <span title={t("contentView.publishedAt", { time: formatPublishedDateTime(content.publishedAt) })} data-testid="content-published">
@@ -1261,6 +1314,31 @@ function TitleRow(props: { content: ContentDetailDto }) {
       <ContentDescription content={content} />
       <CoverFetchStatus contentId={content.id} />
     </div>
+  );
+}
+
+/**
+ * The publisher name the platform reported, shown before the source badge. It may be long
+ * (store names, multi-author credits), so it shrinks and truncates rather than pushing the
+ * rest of the row onto a new line; the hover text and the screen-reader text carry the full name.
+ */
+function ChannelTitle(props: { content: ContentDetailDto }) {
+  const { t } = useTranslation();
+  const name = props.content.source.channelTitle?.trim();
+  if (name === undefined || name === "") {
+    return null;
+  }
+  const label = t("contentView.channel", { name });
+  return (
+    <span
+      className="inline-flex min-w-0 max-w-[min(18rem,45%)] items-center gap-1 rounded-full bg-accent-soft px-2 py-0.5 font-medium text-ink ring-1 ring-accent/25 ring-inset"
+      title={label}
+      data-testid="content-channel"
+    >
+      <UserRound size={12} className="shrink-0 text-accent" aria-hidden="true" />
+      <span className="sr-only">{label}</span>
+      <span className="truncate" aria-hidden="true">{name}</span>
+    </span>
   );
 }
 

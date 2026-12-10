@@ -24,10 +24,6 @@ export const auth = {
   passwordPage: {
     title: "修改密码",
     account: "当前账号",
-    roleValue: {
-      admin: "管理员",
-      user: "普通用户",
-    },
     submit: "修改密码",
     changed: "密码已修改，其它设备上的登录已退出",
   },

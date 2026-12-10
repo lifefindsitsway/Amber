@@ -93,6 +93,13 @@ function focusVisible(element: Element): boolean {
  * opening it again lays out the frame before its first picture; a different file (another
  * quality, a replaced cache) never takes a remembered ratio that is not its own. While a quality
  * switch loads the next file, the frame keeps its height instead of dropping back to 16:9.
+ * `ratioSourceId` names the file for that memory when `activeSourceId` does not stay the same
+ * for the same video (an online stream gets a new id with every play session).
+ *
+ * `onSourceError` hands a file that fails to load to the page instead of going back to the
+ * previous quality: the page replaces the source (a new play session of an online stream),
+ * and the new `activeSourceId` takes over the position and play state of the one that failed,
+ * as a quality switch does. A source that fails again before loading keeps that state.
  */
 export function LocalPlayer(props: {
   src: string;
@@ -107,6 +114,8 @@ export function LocalPlayer(props: {
   onSelectSource?: ((assetId: string) => void) | undefined;
   extensions?: PlayerExtensions | undefined;
   ratioScope?: { userId: string; contentId: string } | undefined;
+  ratioSourceId?: string | undefined;
+  onSourceError?: (() => void) | undefined;
 }) {
   const { t } = useTranslation();
   const controller = usePlayerController();
@@ -133,22 +142,28 @@ export function LocalPlayer(props: {
   const [switchedTo, setSwitchedTo] = useState<string | undefined>(undefined);
   const [notice, setNotice] = useState<string | undefined>(undefined);
   useAutoDismiss(notice, () => setNotice(undefined));
+  // Where a file handed to `onSourceError` stood when it failed: read then, since a file that
+  // never loaded reads paused at 0 by the time its replacement arrives.
+  const [failedAt, setFailedAt] = useState<{ timeMs: number; wasPlaying: boolean } | undefined>(undefined);
+  // Whether the element on screen has started playing at least once.
+  const started = useRef(false);
   // The page may switch the file by itself (a replaced cache); the position carries over then too.
   const [shownSourceId, setShownSourceId] = useState(props.activeSourceId);
   if (props.activeSourceId !== shownSourceId) {
     setShownSourceId(props.activeSourceId);
+    setFailedAt(undefined);
     if (props.activeSourceId === undefined) {
       setSwap(undefined);
     } else if (swap === undefined && shownSourceId !== undefined) {
       // Read while the old element is still mounted: this render has not been committed yet.
-      setSwap({ fromId: shownSourceId, toId: props.activeSourceId, ...snapshotOf(video.current), fallback: false });
+      setSwap({ fromId: shownSourceId, toId: props.activeSourceId, ...(failedAt ?? snapshotOf(video.current)), fallback: false });
       setSwitchedTo(props.activeSourceId);
     } else if (swap !== undefined && swap.toId !== props.activeSourceId) {
       setSwap({ ...swap, toId: props.activeSourceId });
       setSwitchedTo(props.activeSourceId);
     }
   }
-  const ratioScope = ratioScopeOf(props.ratioScope, props.activeSourceId);
+  const ratioScope = ratioScopeOf(props.ratioScope, props.ratioSourceId ?? props.activeSourceId);
   const [ratio, setRatio] = useState(() => (ratioScope === undefined ? undefined : readPlayerRatio(ratioScope)));
   const [ratioKey, setRatioKey] = useState(() => scopeKey(ratioScope));
   const [frameEasing, setFrameEasing] = useState(false);
@@ -220,6 +235,10 @@ export function LocalPlayer(props: {
       }),
     [controller],
   );
+
+  useEffect(() => {
+    started.current = false;
+  }, [videoElement]);
 
   // Both follow the element too: switching quality mounts a new one.
   useEffect(() => {
@@ -470,6 +489,7 @@ export function LocalPlayer(props: {
         onClick={toggle}
         onDoubleClick={toggleFullscreen}
         onPlay={() => {
+          started.current = true;
           setPlaying(true);
           controller.reportPlayback("play");
         }}
@@ -485,7 +505,19 @@ export function LocalPlayer(props: {
           onMetadataRatio(event.currentTarget);
           restoreSwap(event.currentTarget);
         }}
-        onError={failSwap}
+        onError={(event) => {
+          if (props.onSourceError === undefined) {
+            failSwap();
+            return;
+          }
+          // A switch under way already holds the state to restore; otherwise it is this file's,
+          // where an autoplaying file that never started still means to play.
+          const element = event.currentTarget;
+          if (swap === undefined && failedAt === undefined) {
+            setFailedAt({ timeMs: element.currentTime * 1000, wasPlaying: playing || (autoplay && !started.current) });
+          }
+          props.onSourceError();
+        }}
         onDurationChange={(event) => onDuration(event.currentTarget.duration)}
       />
       {/* Always over the picture, too faint to see and never in the way of the pointer. Left

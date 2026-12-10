@@ -263,11 +263,11 @@ describe("TaskPanel", () => {
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 
-  it("points a server administrator to the admin area", async () => {
+  it("points a server administrator to the same concurrency settings", async () => {
     mockApi({ ...baseRoutes({ mode: "server" }), "GET /api/instance-settings": { body: { ...INSTANCE, concurrencyPipeline: 5 } } });
     renderApp(<TaskPanel open onOpenChange={() => undefined} />, { mode: "server" });
     expect((await screen.findByTestId("task-capacity")).textContent).toContain("最多同时处理 5 个任务");
-    expect(screen.getByRole("link", { name: "调整" }).getAttribute("href")).toBe("/admin/instance#concurrency");
+    expect(screen.getByRole("link", { name: "调整" }).getAttribute("href")).toBe("/settings/storage#concurrency");
   });
 
   it("never reads the instance parameters for a server user who is not an administrator", async () => {

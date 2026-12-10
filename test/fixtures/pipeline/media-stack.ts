@@ -12,7 +12,6 @@ import { PendingFileDeleter } from "../../../src/server/application/pending-file
 import { TrashService } from "../../../src/server/application/trash.ts";
 import { LocalImportService } from "../../../src/server/application/local-import.ts";
 import { MediaAssetService } from "../../../src/server/application/media-assets.ts";
-import { StorageQuota } from "../../../src/server/application/storage-quota.ts";
 import { AssetJanitor } from "../../../src/server/pipeline/asset-janitor.ts";
 import { SplitMediaFiles } from "../../../src/server/pipeline/media-files.ts";
 import type { StageExecutors } from "../../../src/server/pipeline/executor.ts";
@@ -78,7 +77,6 @@ export function createMediaStack(options: MediaStackOptions = {}): MediaStack {
     disk: h.disk,
     settings: h.settings,
     grants: new HmacFileGrantVerifier(key),
-    quota: new StorageQuota({ repository, files }),
     newId: h.newId,
     ...(options.maxUploadBytes === undefined ? {} : { maxUploadBytes: options.maxUploadBytes }),
   });

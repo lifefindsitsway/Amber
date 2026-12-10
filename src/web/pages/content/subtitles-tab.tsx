@@ -20,7 +20,7 @@ import { languageNames } from "../../../shared/i18n/zh-CN/languages.ts";
 import { diarizationOffer } from "../../components/asr-diarization.ts";
 import { AsrModelSelect, asrModelOptions, initialAsrModelRef } from "../../components/asr-model-select.tsx";
 import { ErrorView } from "../../components/error-view.tsx";
-import { useDesktop } from "../../desktop/use-desktop.ts";
+import { useCacheReader } from "../../player/media-url.ts";
 import { useSaveContentExport } from "../../export/export-data.ts";
 import { formatDuration } from "../../format.ts";
 import { usePlayerCapabilities, usePlayerTime } from "../../player/player-controller.tsx";
@@ -111,7 +111,8 @@ export function SubtitlesTab() {
   const [filter, setFilter] = useState(() => params.get("search") ?? "");
   const [follow, setFollow] = useState(true);
   const [importing, setImporting] = useState(false);
-  const desktop = useDesktop();
+  // The desktop client and the server mode both export; a plain browser on a local backend cannot save the file.
+  const canBurn = useCacheReader() !== "none";
   const [burning, setBurning] = useState(false);
   const [burnTaskId, setBurnTaskId] = useState<string | undefined>(undefined);
   const [showHistory, setShowHistory] = useState(false);
@@ -395,8 +396,8 @@ export function SubtitlesTab() {
           <Button
             size="sm"
             variant="ghost"
-            disabled={!desktop || revision === undefined}
-            {...(desktop ? {} : { title: t("contentView.player.clientOnly") })}
+            disabled={!canBurn || revision === undefined}
+            {...(canBurn ? {} : { title: t("contentView.player.clientOnly") })}
             onClick={() => setBurning(true)}
             data-testid="subtitles-burn"
           >
@@ -491,7 +492,7 @@ export function SubtitlesTab() {
           }}
         />
       )}
-      {desktop && burning && revision !== undefined ? (
+      {canBurn && burning && revision !== undefined ? (
         <BurnDialog
           key={revision.id}
           contentId={page.content.id}

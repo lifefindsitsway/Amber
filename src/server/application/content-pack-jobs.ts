@@ -3,8 +3,7 @@ import { createReadStream } from "node:fs";
 import { open, rename } from "node:fs/promises";
 import { join } from "node:path";
 import type { ContentPackHeader } from "../domain/content-pack/document.ts";
-import { amberError, type AmberError } from "../domain/errors.ts";
-import { BYTES_PER_GB, formatBytes } from "../../shared/units.ts";
+import { amberError } from "../domain/errors.ts";
 import type { ContentPackSource } from "../ports/content-pack.ts";
 import { syncDirectory } from "../pipeline/cache-swap.ts";
 
@@ -87,6 +86,12 @@ export async function writeRecord(dir: string, name: string, value: unknown): Pr
   await syncDirectory(dir);
 }
 
+/**
+ * How many streamed upload bytes pass between two checks of the disk watermark: a server
+ * upload that passed the check at its start may still overshoot it by this much.
+ */
+export const UPLOAD_DISK_CHECK_BYTES = 64 * 1024 * 1024;
+
 /** `yyyyMMdd-HHmmss` in local time, as the shell names the originals directory. */
 export function localStamp(ms: number): string {
   const date = new Date(ms);
@@ -94,20 +99,3 @@ export function localStamp(ms: number): string {
   return `${date.getFullYear()}${two(date.getMonth() + 1)}${two(date.getDate())}-${two(date.getHours())}${two(date.getMinutes())}${two(date.getSeconds())}`;
 }
 
-/**
- * `storage_quota_exceeded` when `addBytes` more would take the user past their limit;
- * `undefined` when they have none or it fits.
- */
-export function quotaShortfall(usage: { usedBytes: number; storageLimitGB?: number }, addBytes: number): AmberError | undefined {
-  const limitGB = usage.storageLimitGB;
-  if (limitGB === undefined || usage.usedBytes + addBytes <= limitGB * BYTES_PER_GB) {
-    return undefined;
-  }
-  return amberError("storage_quota_exceeded", "the content pack exceeds the user's storage limit", {
-    params: {
-      remaining: formatBytes(Math.max(0, limitGB * BYTES_PER_GB - usage.usedBytes)),
-      used: formatBytes(usage.usedBytes),
-      limit: `${limitGB} GB`,
-    },
-  });
-}

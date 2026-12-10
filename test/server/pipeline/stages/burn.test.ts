@@ -9,7 +9,7 @@ import { FfmpegSubtitleMuxer } from "../../../../src/server/adapters/media-inges
 import { amberError } from "../../../../src/server/domain/errors.ts";
 import { NodeProcessRunner } from "../../../../src/server/adapters/process-runner/node-process-runner.ts";
 import { latestAttempts } from "../../../../src/server/pipeline/projection.ts";
-import { BurnStageExecutor, burnSubtitleRequest, displayGeometry } from "../../../../src/server/pipeline/stages/burn.ts";
+import { BurnStageExecutor, burnSubtitleRequest, displayGeometry, type BurnStageDeps } from "../../../../src/server/pipeline/stages/burn.ts";
 import type { MediaInspection, SubtitleMuxer, SubtitleTrack } from "../../../../src/server/ports/subtitle-muxer.ts";
 import type { BurnOptions, VideoBurner } from "../../../../src/server/ports/video-burner.ts";
 import { defaultSubtitleAppearance, defaultSubtitlePlacement, type SubtitleStyle } from "../../../../src/shared/subtitle-style.ts";
@@ -17,6 +17,8 @@ import { childProcessEnv } from "../../../../src/server/ports/process-runner.ts"
 import { ASR_LINES, seedExportContent, type ExportFixture } from "../../../fixtures/export/export-data.ts";
 import { mediaFixtures } from "../../../fixtures/media/index.ts";
 import { createTaskOfKind, LOCAL, stageRunsOf, taskOf, waitFor } from "../../../fixtures/pipeline/harness.ts";
+import { tempDataDir } from "../../../tools/sqlite.ts";
+import { BYTES_PER_GB } from "../../../../src/shared/units.ts";
 import { createMediaStack, type MediaStack } from "../../../fixtures/pipeline/media-stack.ts";
 import { toolPath, toolsBinDir } from "../../../fixtures/tools.ts";
 
@@ -30,7 +32,10 @@ function realMuxer(): SubtitleMuxer {
   return new FfmpegSubtitleMuxer({ runner: new NodeProcessRunner(), binDir, fontPath: join(binDir, "..", "fonts", "NotoSansSC-Regular.otf"), env: childProcessEnv(process.env) });
 }
 
-function setup(burner?: VideoBurner, extra: { muxer?: SubtitleMuxer; fontDigest?: () => Promise<string> } = {}) {
+function setup(
+  burner?: VideoBurner,
+  extra: { muxer?: SubtitleMuxer; fontDigest?: () => Promise<string>; dataDir?: BurnStageDeps["dataDir"]; diskCheckIntervalMs?: number } = {},
+) {
   let stack: MediaStack | undefined;
   const binDir = toolsBinDir();
   const executor = new BurnStageExecutor({
@@ -48,6 +53,8 @@ function setup(burner?: VideoBurner, extra: { muxer?: SubtitleMuxer; fontDigest?
     muxer: extra.muxer ?? realMuxer(),
     styledSubtitles: (owner, contentId, request) => (stack as MediaStack).h.exports.styledAssOf(owner, contentId, request),
     fontDigest: extra.fontDigest ?? (async () => "sha256:font"),
+    ...(extra.dataDir === undefined ? {} : { dataDir: extra.dataDir }),
+    ...(extra.diskCheckIntervalMs === undefined ? {} : { diskCheckIntervalMs: extra.diskCheckIntervalMs }),
   });
   stack = createMediaStack({ executors: { burn: executor } });
   open.push(stack);
@@ -431,5 +438,173 @@ describe("BurnStageExecutor, styled exports", () => {
     expect(await run()).toBe(first);
     font = "sha256:font-b";
     expect(await run()).not.toBe(first);
+  });
+});
+
+let longVideoPath: string | undefined;
+
+/** A minute of 640×360 picture with sound: long enough that re-encoding it is still running when a check stops it. */
+function longVideo(): string {
+  if (longVideoPath !== undefined) return longVideoPath;
+  const path = join(tempDataDir("amber-burn-long-"), "long.mp4");
+  const run = spawnSync(
+    toolPath("ffmpeg"),
+    ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=25", "-f", "lavfi", "-i", "sine=frequency=440", "-t", "60", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest", path],
+    { encoding: "utf8" },
+  );
+  if (run.status !== 0) throw new Error(`ffmpeg could not generate the long video: ${run.stderr}`);
+  longVideoPath = path;
+  return path;
+}
+
+/** The real burner, recording whether a run ended on its own or was stopped, and calling `onStarted` at its first progress. */
+function observedBurner(onStarted: () => void) {
+  const binDir = toolsBinDir();
+  const real = new FfmpegVideoBurner({ runner: new NodeProcessRunner(), binDir, fontsDir: join(binDir, "..", "fonts"), env: childProcessEnv(process.env) });
+  const outcomes: Array<"finished" | "stopped"> = [];
+  const burner: VideoBurner = {
+    async burn(input, output, onProgress, signal, options) {
+      let started = false;
+      try {
+        const result = await real.burn(input, output, (progress) => {
+          if (!started && progress > 0) {
+            started = true;
+            onStarted();
+          }
+          onProgress(progress);
+        }, signal, options);
+        outcomes.push("finished");
+        return result;
+      } catch (error) {
+        outcomes.push(signal.aborted ? "stopped" : "finished");
+        throw error;
+      }
+    },
+  };
+  return { burner, outcomes };
+}
+
+/** A data directory probe: well within its limits until tripped, then just past the `maxDataGB` cap; `failures` readings throw first. */
+function dataDirProbe(stack: () => MediaStack) {
+  const state = { tripped: false, failures: 0, reads: 0 };
+  const disk = {
+    async diskUsage() {
+      state.reads += 1;
+      if (state.tripped && state.failures > 0) {
+        state.failures -= 1;
+        throw new Error("statfs failed");
+      }
+      const cap = stack().h.settings.effective().maxDataGB * BYTES_PER_GB;
+      return { usedBytes: state.tripped ? cap + 1 : 1 * BYTES_PER_GB, freeBytes: 500 * BYTES_PER_GB, totalBytes: 1000 * BYTES_PER_GB };
+    },
+  };
+  return { state, disk };
+}
+
+/** Every file left in the Content's asset directory, partial files included. */
+async function productFiles(stack: MediaStack, contentId: string): Promise<string[]> {
+  return stack.files.list(`assets/${LOCAL.userId}/${contentId}`);
+}
+
+function burnProducts(stack: MediaStack, taskId: string) {
+  return stack.h.repository.withTransaction((scope) => scope.mediaAssets.listByTask(LOCAL.userId, taskId));
+}
+
+describe("BurnStageExecutor watching the data directory", () => {
+  it("stops ffmpeg once the data directory passes its cap mid-export, removes the partial file and fails with disk_low, past unreadable readings", async () => {
+    let stack: MediaStack | undefined;
+    const probe = dataDirProbe(() => stack as MediaStack);
+    // The first readings after the cap is passed fail; the monitor keeps going and the next one stops the export.
+    probe.state.failures = 2;
+    const { burner, outcomes } = observedBurner(() => {
+      probe.state.tripped = true;
+    });
+    const settings = { effective: () => (stack as MediaStack).h.settings.effective() };
+    const created = setup(burner, { dataDir: { disk: probe.disk, settings }, diskCheckIntervalMs: 50 });
+    const s = created.stack;
+    stack = s;
+    const { fixture } = created;
+    addOriginal(s, fixture, longVideo());
+    const taskId = createTaskOfKind(s.h, "burn", { mode: "original", revisionId: fixture.corrected.revision.id }, { contentId: fixture.contentId });
+    s.h.scheduler.start();
+    await waitFor(() => taskOf(s.h, taskId).statusProjection === "failed", 60_000);
+    expect(latestAttempts(stageRunsOf(s.h, taskId))[0]?.error).toMatchObject({ class: "disk_low", code: "disk_low" });
+    expect(outcomes).toEqual(["stopped"]);
+    expect(probe.state.failures).toBe(0);
+    expect(await productFiles(s, fixture.contentId)).toEqual([]);
+    expect(burnProducts(s, taskId)).toEqual([]);
+  }, 90_000);
+
+  it("cancelling stops ffmpeg and leaves no partial file or product", async () => {
+    let stack: MediaStack | undefined;
+    let taskId = "";
+    const probe = dataDirProbe(() => stack as MediaStack);
+    const { burner, outcomes } = observedBurner(() => {
+      (stack as MediaStack).h.tasks.cancel(LOCAL, taskId);
+    });
+    const settings = { effective: () => (stack as MediaStack).h.settings.effective() };
+    const created = setup(burner, { dataDir: { disk: probe.disk, settings }, diskCheckIntervalMs: 50 });
+    const s = created.stack;
+    stack = s;
+    const { fixture } = created;
+    addOriginal(s, fixture, longVideo());
+    taskId = createTaskOfKind(s.h, "burn", { mode: "original", revisionId: fixture.corrected.revision.id }, { contentId: fixture.contentId });
+    s.h.scheduler.start();
+    await waitFor(() => taskOf(s.h, taskId).statusProjection === "cancelled", 60_000);
+    await s.h.scheduler.whenIdle();
+    expect(outcomes).toEqual(["stopped"]);
+    expect(await productFiles(s, fixture.contentId)).toEqual([]);
+    expect(burnProducts(s, taskId)).toEqual([]);
+  }, 90_000);
+
+  it("checks once more before the product is committed", async () => {
+    let stack: MediaStack | undefined;
+    const probe = dataDirProbe(() => stack as MediaStack);
+    const burner: VideoBurner = {
+      async burn(_input, output) {
+        await writeFile(output.path, "burned");
+        // Passes the cap only as the tool ends: no periodic reading sees it.
+        probe.state.tripped = true;
+        return { sizeBytes: 6, encoder: "libx264" };
+      },
+    };
+    const settings = { effective: () => (stack as MediaStack).h.settings.effective() };
+    const created = setup(burner, { dataDir: { disk: probe.disk, settings }, diskCheckIntervalMs: 3_600_000 });
+    const s = created.stack;
+    stack = s;
+    const { withAudio } = mediaFixtures();
+    addOriginal(s, created.fixture, withAudio.path);
+    const taskId = createTaskOfKind(s.h, "burn", { mode: "original", revisionId: created.fixture.corrected.revision.id }, { contentId: created.fixture.contentId });
+    s.h.scheduler.start();
+    await waitFor(() => taskOf(s.h, taskId).statusProjection === "failed");
+    expect(latestAttempts(stageRunsOf(s.h, taskId))[0]?.error?.class).toBe("disk_low");
+    expect(probe.state.reads).toBe(1);
+    expect(await productFiles(s, created.fixture.contentId)).toEqual([]);
+    expect(burnProducts(s, taskId)).toEqual([]);
+  });
+
+  it("treats an empty product as a failed export, watched or not", async () => {
+    const burner: VideoBurner = {
+      async burn(_input, output) {
+        await writeFile(output.path, "");
+        return { sizeBytes: 0, encoder: "libx264" };
+      },
+    };
+    for (const watched of [false, true]) {
+      let stack: MediaStack | undefined;
+      const probe = dataDirProbe(() => stack as MediaStack);
+      const settings = { effective: () => (stack as MediaStack).h.settings.effective() };
+      const created = setup(burner, watched ? { dataDir: { disk: probe.disk, settings } } : {});
+      const s = created.stack;
+      stack = s;
+      const { withAudio } = mediaFixtures();
+      addOriginal(s, created.fixture, withAudio.path);
+      const taskId = createTaskOfKind(s.h, "burn", { mode: "original", revisionId: created.fixture.corrected.revision.id }, { contentId: created.fixture.contentId });
+      s.h.scheduler.start();
+      await waitFor(() => taskOf(s.h, taskId).statusProjection === "failed");
+      expect(latestAttempts(stageRunsOf(s.h, taskId))[0]?.error, String(watched)).toMatchObject({ class: "internal", code: "internal.tool_failed" });
+      expect(await productFiles(s, created.fixture.contentId)).toEqual([]);
+      expect(burnProducts(s, taskId)).toEqual([]);
+    }
   });
 });

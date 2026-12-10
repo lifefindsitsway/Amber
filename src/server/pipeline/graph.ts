@@ -57,10 +57,12 @@ export function stageGraph(kind: TaskKind, sourceKind: ContentSourceKind | undef
       return [{ stage: "translate", dependencies: [], requirement: "llm_configured" }];
     case "summarize_collection":
       return [{ stage: "collection_summary", dependencies: [], requirement: "llm_configured" }];
+    // Both run in both modes. StageRuns stored with the old `client_only` condition still
+    // run: conditions are read from this graph, never from the stored run.
     case "cache_media":
-      return [{ stage: "cache_media", dependencies: [], condition: "client_only", heavy: true }];
+      return [{ stage: "cache_media", dependencies: [], heavy: true }];
     case "burn":
-      return [{ stage: "burn", dependencies: [], condition: "client_only", heavy: true }];
+      return [{ stage: "burn", dependencies: [], heavy: true }];
   }
 }
 

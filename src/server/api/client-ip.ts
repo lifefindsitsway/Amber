@@ -10,16 +10,11 @@ export class ClientIpResolver {
   private readonly trusted = new BlockList();
   private readonly any: boolean;
 
-  /** Throws on a malformed CIDR so a bad configuration fails start-up. */
+  /** Throws on a malformed or too wide CIDR (`parseTrustedProxyCidr`) so a bad configuration fails start-up. */
   constructor(trustedProxyCidrs: readonly string[] = []) {
     for (const cidr of trustedProxyCidrs) {
-      const [address, prefix] = cidr.trim().split("/");
-      const family = address === undefined ? 0 : isIP(address);
-      const bits = Number(prefix);
-      if (family === 0 || prefix === undefined || !Number.isInteger(bits) || bits < 0 || bits > (family === 4 ? 32 : 128)) {
-        throw new Error(`invalid trusted proxy CIDR: ${cidr}`);
-      }
-      this.trusted.addSubnet(address as string, bits, family === 4 ? "ipv4" : "ipv6");
+      const { address, bits, family } = parseTrustedProxyCidr(cidr);
+      this.trusted.addSubnet(address, bits, family);
     }
     this.any = trustedProxyCidrs.length > 0;
   }
@@ -38,6 +33,47 @@ export class ClientIpResolver {
     const family = isIP(address);
     return family !== 0 && this.trusted.check(address, family === 4 ? "ipv4" : "ipv6");
   }
+}
+
+/**
+ * Where a trusted proxy may sit: loopback and private networks. A proxy is
+ * believed about who the client is, so a range reaching into public address space (up to
+ * `0.0.0.0/0`) would let anyone there choose the address that login throttling counts.
+ */
+const PROXY_RANGES: ReadonlyArray<{ network: string; bits: number; family: "ipv4" | "ipv6" }> = [
+  { network: "127.0.0.0", bits: 8, family: "ipv4" },
+  { network: "10.0.0.0", bits: 8, family: "ipv4" },
+  { network: "172.16.0.0", bits: 12, family: "ipv4" },
+  { network: "192.168.0.0", bits: 16, family: "ipv4" },
+  { network: "::1", bits: 128, family: "ipv6" },
+  { network: "fc00::", bits: 7, family: "ipv6" },
+];
+
+/**
+ * One `AMBER_TRUSTED_PROXY_CIDRS` entry: a well-formed CIDR lying wholly inside a loopback
+ * or private range (`PROXY_RANGES`). Throws with the entry named otherwise.
+ */
+export function parseTrustedProxyCidr(cidr: string): { address: string; bits: number; family: "ipv4" | "ipv6" } {
+  const [address = "", prefix, extra] = cidr.trim().split("/");
+  const version = isIP(address);
+  const bits = Number(prefix);
+  if (version === 0 || prefix === undefined || prefix === "" || extra !== undefined || !Number.isInteger(bits) || bits < 0 || bits > (version === 4 ? 32 : 128)) {
+    throw new Error(`invalid trusted proxy CIDR: ${cidr}`);
+  }
+  const family = version === 4 ? "ipv4" : "ipv6";
+  // A subnet at least as narrow as a range, whose first address lies in it, lies wholly in it.
+  const inside = PROXY_RANGES.some((range) => {
+    if (range.family !== family || bits < range.bits) {
+      return false;
+    }
+    const list = new BlockList();
+    list.addSubnet(range.network, range.bits, range.family);
+    return list.check(address, family);
+  });
+  if (!inside) {
+    throw new Error(`trusted proxy CIDR must lie within loopback or private networks (127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, ::1/128, fc00::/7): ${cidr}`);
+  }
+  return { address, bits, family };
 }
 
 /** Parses the comma-separated `AMBER_TRUSTED_PROXY_CIDRS`; unset or blank means none. */

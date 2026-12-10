@@ -24,7 +24,12 @@ export type PlayerSource =
   | { kind: "youtube"; videoId: string; originalUrl?: string }
   | { kind: "bilibili"; bvid: string; page?: number; cid?: string; originalUrl?: string }
   | { kind: "local" }
-  /** A platform Content whose platform has no embeddable player: it plays only from a cached copy. */
+  /**
+   * A platform Content without an embeddable player whose video the backend relays: it plays in
+   * the `<video>` player from a play session opened when the user first asks to play.
+   */
+  | { kind: "stream"; platform: Platform; originalUrl?: string }
+  /** A platform Content whose platform has no embeddable player and no relay: it plays only from a cached copy. */
   | { kind: "no_online_player"; platform: Platform; originalUrl?: string }
   | { kind: "none" };
 
@@ -37,17 +42,22 @@ export const CAPABILITIES: Readonly<Record<PlayerSource["kind"], PlayerCapabilit
   // The embedded Bilibili player has URL parameters only: no postMessage or JS API.
   bilibili: { seekMode: "reload", timeTracking: "unsupported", remembersPosition: false, rangePlayback: "jump" },
   local: { seekMode: "direct", timeTracking: "supported", remembersPosition: true, rangePlayback: "play" },
+  // The same `<video>` player as a local file, fed from the relay.
+  stream: { seekMode: "direct", timeTracking: "supported", remembersPosition: true, rangePlayback: "play" },
   // Nothing plays until a cached copy does, and that one is the local player.
   no_online_player: { seekMode: "unsupported", timeTracking: "unsupported", remembersPosition: false, rangePlayback: "unsupported" },
   none: { seekMode: "unsupported", timeTracking: "unsupported", remembersPosition: false, rangePlayback: "unsupported" },
 };
 
 /**
- * Whether Contents from this source can be watched in the platform's own embedded player.
- * Decided by the platform capability table alone, so a new platform needs no change here.
+ * Whether Contents from this source can be watched online: in the platform's own embedded
+ * player, or in the `<video>` player through the backend's relay. Decided by the platform
+ * capability table alone, so a new platform needs no change here.
  */
 export function hasOnlinePlayer(kind: ContentSourceKind): boolean {
-  return kind !== "local" && platformCapabilities(kind).onlinePlayer;
+  if (kind === "local") return false;
+  const capabilities = platformCapabilities(kind);
+  return capabilities.onlinePlayer || capabilities.relayedStream;
 }
 
 /** Whether this source is shown in a platform iframe (as opposed to the local player or nothing). */
@@ -59,8 +69,9 @@ export function isEmbedded(source: PlayerSource): source is EmbeddedSource {
 export function playerSourceOf(content: Pick<ContentDto, "source">): PlayerSource {
   const { source } = content;
   const originalUrl = source.sourceUrl === undefined ? {} : { originalUrl: source.sourceUrl };
-  if (source.kind !== "local" && !hasOnlinePlayer(source.kind)) {
-    return { kind: "no_online_player", platform: source.kind, ...originalUrl };
+  if (source.kind !== "local" && !platformCapabilities(source.kind).onlinePlayer) {
+    const kind = platformCapabilities(source.kind).relayedStream ? "stream" : "no_online_player";
+    return { kind, platform: source.kind, ...originalUrl };
   }
   if (source.kind === "youtube" && source.platformContentId !== undefined) {
     return { kind: "youtube", videoId: source.platformContentId, ...originalUrl };

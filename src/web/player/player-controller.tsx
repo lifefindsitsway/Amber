@@ -11,6 +11,14 @@ export interface PlayerDriver {
   play?(): void;
   /** Pauses playback; offered by players that can be paused by script (needed to stop at the end of a range). */
   pause?(): void;
+  /**
+   * A stand-in for a player that is not loaded yet (an online stream before it connects). It
+   * declares the capabilities of the player it stands for, so the page offers the same entry
+   * points before and after; a user's seek reaches it only as a request to load that player,
+   * while the position itself (and any remembered or carried one) keeps waiting for the real
+   * player. Nothing is applied when it attaches, so opening a page never loads anything.
+   */
+  standby?: boolean;
 }
 
 /** What 「播放一段」 does with the mounted player; see `PlayerCapabilities.rangePlayback`. */
@@ -95,7 +103,7 @@ export class PlayerController {
     this.driver = driver;
     this.timeMs = undefined;
     this.playing = false;
-    this.applyPending(driver);
+    if (driver.standby !== true) this.applyPending(driver);
     this.emit();
     return () => {
       if (this.driver === driver) {
@@ -132,6 +140,12 @@ export class PlayerController {
     if (this.pending !== undefined && RANK[this.pending.priority] > RANK[priority]) return;
     this.pending = { ms, priority };
     if (this.driver === undefined) return;
+    if (this.driver.standby === true) {
+      // The position waits for the player the stand-in loads; only the user's own choice loads it.
+      if (priority === "user") this.driver.seek(ms);
+      this.emit();
+      return;
+    }
     this.applyPending(this.driver);
     // A seek nobody can perform is not kept for the next player.
     if (priority === "user" && this.pending?.priority === "user") this.pending = undefined;

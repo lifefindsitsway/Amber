@@ -29,27 +29,31 @@ describe("player capabilities", () => {
     expect(CAPABILITIES.none.rangePlayback).toBe("unsupported");
   });
 
-  it("puts a platform without an online player in its own category, whatever identifiers it has", () => {
+  it("plays a relayed platform online in the local player, whatever identifiers it has", () => {
     expect(
       playerSourceOf({ source: { kind: "xiaohongshu", platformContentId: "64f0c0ffee0000000000abcd", sourceUrl: "https://www.xiaohongshu.com/explore/64f0c0ffee0000000000abcd?xsec_token=TESTONLY_token1" } }),
-    ).toEqual({ kind: "no_online_player", platform: "xiaohongshu", originalUrl: "https://www.xiaohongshu.com/explore/64f0c0ffee0000000000abcd?xsec_token=TESTONLY_token1" });
+    ).toEqual({ kind: "stream", platform: "xiaohongshu", originalUrl: "https://www.xiaohongshu.com/explore/64f0c0ffee0000000000abcd?xsec_token=TESTONLY_token1" });
     expect(playerSourceOf({ source: { kind: "douyin", platformContentId: "7300000000000000001", sourceUrl: "https://www.douyin.com/video/7300000000000000001" } })).toEqual({
-      kind: "no_online_player",
+      kind: "stream",
       platform: "douyin",
       originalUrl: "https://www.douyin.com/video/7300000000000000001",
     });
-    expect(playerSourceOf({ source: { kind: "douyin" } })).toEqual({ kind: "no_online_player", platform: "douyin" });
+    expect(playerSourceOf({ source: { kind: "douyin" } })).toEqual({ kind: "stream", platform: "douyin" });
     expect(isEmbedded(playerSourceOf({ source: { kind: "douyin" } }))).toBe(false);
+    // The same `<video>` player as a local file: seeking, following, remembering, ranges.
+    expect(CAPABILITIES.stream).toEqual(CAPABILITIES.local);
     expect(CAPABILITIES.no_online_player).toEqual({ seekMode: "unsupported", timeTracking: "unsupported", remembersPosition: false, rangePlayback: "unsupported" });
   });
 
-  it("reads whether a source has an online player from the platform capability table only", () => {
+  it("reads whether a source plays online, and in which player, from the platform capability table only", () => {
     for (const platform of PLATFORMS) {
-      expect(hasOnlinePlayer(platform)).toBe(PLATFORM_CAPABILITIES[platform].onlinePlayer);
-      // Every platform either embeds or falls into the cache-only category.
+      const { onlinePlayer, relayedStream } = PLATFORM_CAPABILITIES[platform];
+      expect(hasOnlinePlayer(platform)).toBe(onlinePlayer || relayedStream);
+      // An embeddable player first, then the relay, else the cache-only category.
       const source = playerSourceOf({ source: { kind: platform, platformContentId: "id1" } });
-      expect(source.kind === "no_online_player").toBe(!PLATFORM_CAPABILITIES[platform].onlinePlayer);
-      expect(isEmbedded(source)).toBe(PLATFORM_CAPABILITIES[platform].onlinePlayer);
+      expect(isEmbedded(source)).toBe(onlinePlayer);
+      expect(source.kind === "stream").toBe(!onlinePlayer && relayedStream);
+      expect(source.kind === "no_online_player").toBe(!onlinePlayer && !relayedStream);
     }
     expect(hasOnlinePlayer("local")).toBe(false);
   });

@@ -18,6 +18,7 @@ import type { ContentPackExportService } from "../../application/content-pack-ex
 import type { ContentPackImportService } from "../../application/content-pack-import.ts";
 import { contentDisposition } from "../../domain/export/filename.ts";
 import { principalOf } from "../auth.ts";
+import { abortStalledUpload } from "../upload-stall.ts";
 import { parseInput, sendValidated } from "../validation.ts";
 
 const jobParamsSchema = z.object({ id: z.string().min(1).max(64) });
@@ -85,6 +86,7 @@ export function registerContentPackRoutes(
     void app.register(async (scope) => {
       scope.addContentTypeParser(PACK_MIME, (_request, payload, done) => done(null, payload));
       scope.post("/api/content-packs/imports/upload", async (request, reply) => {
+        abortStalledUpload(request);
         const fileName = single(request.headers["x-amber-filename"]);
         const decoded = fileName === undefined ? undefined : safeDecode(fileName);
         const body = request.body as AsyncIterable<Uint8Array>;

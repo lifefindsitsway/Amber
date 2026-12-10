@@ -373,7 +373,7 @@ describe("Sidebar", () => {
     await waitFor(() => expect(calls.find((call) => call.method === "POST" && call.path === "/api/collections")?.body).toEqual({ name: "新课" }));
   });
 
-  it("names the signed-in administrator and offers the server menu in order; logout returns to /login", async () => {
+  it("names the signed-in administrator and offers the server menu in order, without an administration entry; logout returns to /login", async () => {
     const { calls } = mockApi({ ...baseRoutes({ mode: "server" }), "POST /api/auth/logout": { status: 204 } });
     localStorage.removeItem("amber.sidebar.collapsed");
     renderApp(
@@ -384,25 +384,28 @@ describe("Sidebar", () => {
       { route: "/library", mode: "server" },
     );
     const card = await screen.findByTestId("account-card");
-    await waitFor(() => expect(card.textContent).toBe("admin"));
+    // The same settings entry as the desktop client; the account is named inside the menu.
+    expect(card.textContent).toBe("设置");
+    expect(card.querySelector("svg.lucide-settings")).not.toBeNull();
     fireEvent.keyDown(card, { key: "Enter" });
     await screen.findByRole("menuitem", { name: "登出" });
-    expect(menuLabels()).toEqual(["功能设置", "外观设置", "AI 使用量", "修改密码", "系统管理", "关于 Amberv0.0.0-test", "登出"]);
+    expect(screen.getByTestId("account-name").textContent).toBe("admin");
+    expect(menuLabels()).toEqual(["功能设置", "外观设置", "AI 使用量", "修改密码", "关于 Amberv0.0.0-test", "登出"]);
     fireEvent.click(screen.getByRole("menuitem", { name: "登出" }));
     await waitFor(() => expect(screen.getByTestId("where").textContent).toBe("/login"));
     expect(calls.find((call) => call.path === "/api/auth/logout")?.headers["x-amber-request"]).toBe("1");
   });
 
-  it("shows a regular user's display name and leaves out the admin entry", async () => {
+  it("shows the display name when the account has one", async () => {
     mockApi({
       ...baseRoutes({ mode: "server" }),
       "GET /api/auth/me": { body: { userId: "u2", username: "alice", displayName: "Alice", role: "user", mode: "server", mustChangePassword: false } },
     });
     renderApp(<Sidebar onOpenOmnibox={() => undefined} onOpenTasks={() => undefined} />, { route: "/library", mode: "server" });
     const card = await screen.findByTestId("account-card");
-    await waitFor(() => expect(card.textContent).toBe("Alice"));
     fireEvent.keyDown(card, { key: "Enter" });
     await screen.findByRole("menuitem", { name: "登出" });
+    await waitFor(() => expect(screen.getByTestId("account-name").textContent).toBe("Alice"));
     expect(menuLabels()).toEqual(["功能设置", "外观设置", "AI 使用量", "修改密码", "关于 Amberv0.0.0-test", "登出"]);
   });
 
@@ -415,6 +418,7 @@ describe("Sidebar", () => {
     fireEvent.keyDown(card, { key: "Enter" });
     await screen.findByRole("menuitem", { name: /关于 Amber/ });
     expect(menuLabels()).toEqual(["功能设置", "外观设置", "AI 使用量", "关于 Amberv0.0.0-test"]);
+    expect(screen.queryByTestId("account-name")).toBeNull();
   });
 
   it("puts the network status under the account card, beside its button rather than in it", async () => {
@@ -441,7 +445,7 @@ describe("Sidebar", () => {
     localStorage.setItem("amber.sidebar.collapsed", "1");
     renderApp(<Sidebar onOpenOmnibox={() => undefined} onOpenTasks={() => undefined} />, { route: "/library", mode: "server" });
     const card = await screen.findByTestId("account-card");
-    await waitFor(() => expect(card.getAttribute("aria-label")).toBe("admin"));
+    await waitFor(() => expect(card.getAttribute("aria-label")).toBe("设置"));
     const status = await screen.findByTestId("sidebar-network-status");
     expect(card.nextElementSibling).toBe(screen.getByTestId("sidebar-network"));
     expect(status.textContent).toBe("");

@@ -1,6 +1,8 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { LightMyRequestResponse } from "fastify";
+import { monotonicFactory } from "ulid";
+import { Argon2PasswordHasher } from "../../../src/server/adapters/auth/server/password.ts";
 import { compose, type Composition } from "../../../src/server/compose.ts";
 import { tempDataDir } from "../../tools/sqlite.ts";
 
@@ -32,7 +34,11 @@ export interface ComposedStack {
   /** Logs in, completing a forced password change; returns the `Cookie` value. */
   login(username: string): Promise<string>;
   adminCookie: string;
-  /** A user created by the administrator and logged in once; returns its id and cookie. */
+  /**
+   * A second account written straight into the database of the running instance, logged in
+   * once; returns its id and cookie. Server mode keeps a single account and has no API to
+   * create another: this exists only to prove that owners stay isolated in the data layer.
+   */
   createUser(username: string): Promise<{ id: string; cookie: string }>;
   close(): Promise<void>;
 }
@@ -46,6 +52,10 @@ function cookieOf(response: LightMyRequestResponse): string | undefined {
   }
   return undefined;
 }
+
+/** Cheap argon2id parameters for fixture accounts; a login re-hashes with the production ones. */
+const FIXTURE_HASHER = new Argon2PasswordHasher({ memoryKiB: 8, iterations: 1, parallelism: 1 });
+const newUserId = monotonicFactory();
 
 export async function composeServerStack(): Promise<ComposedStack> {
   const dataDir = tempDataDir("amber-stack-");
@@ -114,14 +124,13 @@ export async function composeServerStack(): Promise<ComposedStack> {
     login: (username) => login(username),
     adminCookie,
     async createUser(username) {
-      const created = await send({ method: "POST", url: "/api/admin/users", payload: { username, password: INITIAL_PASSWORD, role: "user" } }, adminCookie);
-      if (created.statusCode !== 201) {
-        throw new Error(`creating ${username} failed: ${created.statusCode} ${created.body}`);
-      }
-      const id = (created.json() as { id: string }).id;
-      // A new account only has its initial password: trying the other first would spend
-      // the login rate limit, which a stack with several users then runs into.
-      return { id, cookie: await login(username, INITIAL_PASSWORD) };
+      const id = newUserId();
+      const passwordHash = await FIXTURE_HASHER.hash(STACK_PASSWORD);
+      composition.repository.withTransaction((scope) => {
+        scope.users.insert({ id, role: "user", status: "active", createdAt: Date.now() });
+        scope.users.putCredential({ userId: id, username, passwordHash, mustChangePassword: false });
+      });
+      return { id, cookie: await login(username) };
     },
     close: () => composition.shutdown(),
   };

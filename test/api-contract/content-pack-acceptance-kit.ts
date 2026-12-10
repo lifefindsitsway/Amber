@@ -32,7 +32,7 @@ import type { TranscriptSegmentPageDto } from "../../src/shared/dto/transcript.t
 import type { AppError } from "../../src/shared/errors.ts";
 import type { SegmentId } from "../../src/shared/ids.ts";
 import { AVATAR_WEBP, FIGURE_WEBP, MP4_HEAD, sha256, writeSamplePack } from "../fixtures/content-pack/pack.ts";
-import { composeServerStack, STACK_ORIGIN, STACK_PASSWORD, type ComposedStack, type StackRequest } from "../fixtures/server/composed-stack.ts";
+import { ADMIN_USERNAME, composeServerStack, STACK_ORIGIN, STACK_PASSWORD, type ComposedStack, type StackRequest } from "../fixtures/server/composed-stack.ts";
 import { tempDataDir } from "../tools/sqlite.ts";
 
 /**
@@ -79,9 +79,6 @@ export async function closeStack(stack: ComposedStack): Promise<void> {
   await stack.close();
 }
 
-/** The password a new user is created with; the first login replaces it with `STACK_PASSWORD`. */
-const FIRST_PASSWORD = "first-placeholder-pw";
-
 function sessionCookieOf(response: LightMyRequestResponse): string | undefined {
   const header = response.headers["set-cookie"];
   const values = Array.isArray(header) ? header : header === undefined ? [] : [header];
@@ -89,24 +86,20 @@ function sessionCookieOf(response: LightMyRequestResponse): string | undefined {
 }
 
 /**
- * A user created by the administrator and logged in once. Unlike the stack fixture's, it never
- * tries a wrong password first, so a case may create many users without the login throttle
- * (which counts failed attempts per address) refusing them.
+ * The instance's own single account, already logged in. A test that restarts the server on
+ * the same data directory uses this one: a server with more than one account refuses to start.
  */
+export async function ownAccount(stack: ComposedStack): Promise<Device> {
+  const me = await stack.send({ method: "GET", url: "/api/auth/me" }, stack.adminCookie);
+  expect(me.statusCode, me.body).toBe(200);
+  return { stack, id: (me.json() as { userId: string }).userId, username: ADMIN_USERNAME, cookie: stack.adminCookie };
+}
+
+/** A further account written into the instance's database and logged in once (`ComposedStack.createUser`). */
 export async function addUser(stack: ComposedStack, prefix = "user"): Promise<Device> {
   userCount += 1;
   const username = `${prefix}-${userCount}`;
-  const created = await stack.send({ method: "POST", url: "/api/admin/users", payload: { username, password: FIRST_PASSWORD, role: "user" } }, stack.adminCookie);
-  expect(created.statusCode, created.body).toBe(201);
-  const id = (created.json() as { id: string }).id;
-  const login = await stack.send({ method: "POST", url: "/api/auth/login", payload: { username, password: FIRST_PASSWORD } });
-  expect(login.statusCode, login.body).toBe(200);
-  let cookie = sessionCookieOf(login) as string;
-  if ((login.json() as { mustChangePassword: boolean }).mustChangePassword) {
-    const changed = await stack.send({ method: "POST", url: "/api/auth/change-password", payload: { currentPassword: FIRST_PASSWORD, newPassword: STACK_PASSWORD } }, cookie);
-    expect(changed.statusCode, changed.body).toBe(200);
-    cookie = sessionCookieOf(changed) ?? cookie;
-  }
+  const { id, cookie } = await stack.createUser(username);
   return { stack, id, username, cookie };
 }
 

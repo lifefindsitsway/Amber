@@ -17,7 +17,7 @@ import { EXPECTED_CACHE_DIR_REASONS, EXPECTED_ERROR_CLASSES, EXPECTED_REFINED_CO
 
 describe("error classes", () => {
   it("declares exactly the catalogue classes in catalogue order", () => {
-    expect(EXPECTED_ERROR_CLASSES).toHaveLength(45);
+    expect(EXPECTED_ERROR_CLASSES).toHaveLength(44);
     expect([...ERROR_CLASSES]).toEqual(EXPECTED_ERROR_CLASSES.map((entry) => entry.name));
   });
 
@@ -62,7 +62,7 @@ describe("REFINED_ERROR_CODES", () => {
 
 describe("REFINED_ERROR_CODE_REGISTRY", () => {
   it("registers exactly the catalogue refined codes", () => {
-    expect(EXPECTED_REFINED_CODES).toHaveLength(144);
+    expect(EXPECTED_REFINED_CODES).toHaveLength(145);
     expect([...REFINED_ERROR_CODES].sort()).toEqual(EXPECTED_REFINED_CODES.map((entry) => entry.code).sort());
   });
 

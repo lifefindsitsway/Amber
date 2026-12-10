@@ -92,7 +92,9 @@ yt-dlp、FFmpeg、Deno 与字幕字体来自固定版本的 Amber Runtime Assets
 
 ### 服务器模式
 
-同一套代码还有一个多用户的服务器模式，只用于开发与自动化测试，缺省只监听 `127.0.0.1`：
+同一套代码还有一个单用户的服务器模式：一个实例只有一个账号（管理员）。它用于开发与自动化测试，也可以按下文部署到自己的服务器，经 HTTPS 从公网访问。
+
+本机开发与测试（缺省只监听 `127.0.0.1`）：
 
 ```sh
 pnpm build
@@ -100,7 +102,195 @@ AMBER_MODE=server AMBER_DATA_DIR=<数据目录> AMBER_BIN_DIR=.amber-tools/bin \
 AMBER_PUBLIC_ORIGIN=http://127.0.0.1:3000 node dist/server/server.js
 ```
 
-首次启动会在控制台输出一次性 setup token，打开 `http://127.0.0.1:3000/setup` 创建管理员。
+首次启动会在控制台输出一次性 setup token，打开 `http://127.0.0.1:3000/setup` 创建账号。
+
+#### 部署到服务器
+
+推荐的结构：Caddy 在同一台机器上负责 HTTPS，Amber 只监听 `127.0.0.1`。下文以域名 `amber.example.com`、端口 `3000`、程序目录 `/opt/amber`、数据目录 `/var/lib/amber` 为例。
+
+启动时会检查部署方式，不符合时拒绝启动并说明原因：
+
+| 监听地址（`AMBER_HOST`） | 对外地址（`AMBER_PUBLIC_ORIGIN`） | 结果 |
+|---|---|---|
+| 回环 | `http://` 回环地址 | 允许（本机开发） |
+| 回环 | `https://` 域名 | 允许（推荐的部署方式） |
+| 非回环 | 回环地址 | 拒绝 |
+| 非回环 | `https://` 域名 | 须设置 `AMBER_LISTEN_PUBLIC=1`，不推荐 |
+| 任意 | `http://` 域名 | 拒绝 |
+
+对外地址是域名时，`AMBER_TRUSTED_PROXY_CIDRS` 必须填写反向代理所在的网段（同机的 Caddy 写 `127.0.0.1/32`），且只接受回环与私网网段。不填时所有请求的来源都是代理的地址，按来源 IP 的登录限速会变成对所有人生效。启动日志会打印一行 `deployment`，列出监听地址、对外地址、可信代理与本机浏览器登录功能是否启用（公网部署下该功能自动关闭）。
+
+**准备**：服务器上安装满足 `engines` 的 Node.js 与 pnpm，按「本地开发」取得源码与 Runtime Assets，然后在 `/opt/amber` 执行 `pnpm install --frozen-lockfile`、`pnpm setup:tools --assets runtime-assets`、`pnpm build`。创建专用系统用户：
+
+```sh
+sudo useradd --system --home-dir /var/lib/amber --shell /usr/sbin/nologin amber
+sudo install -d -o amber -g amber -m 0700 /var/lib/amber
+```
+
+Amber 启动时会把自己拥有的数据目录根目录权限设为 `0700`。
+
+**Caddyfile**（`/etc/caddy/Caddyfile`）：
+
+```caddyfile
+{
+	servers {
+		timeouts {
+			read_header 10s
+			idle 2m
+		}
+	}
+}
+
+amber.example.com {
+	reverse_proxy 127.0.0.1:3000
+}
+```
+
+`read_header` 限制读取请求头的时间。不要设置 `read_body` 与 `write`：它们限制整个上传或下载的时长，会中断大文件和实时进度推送。上传中途连续 60 秒收不到数据时，Amber 自己会中止并清理。Caddy 会丢弃客户端自带的 `X-Forwarded-For`，再写入真实来源地址，Amber 只信任来自 `AMBER_TRUSTED_PROXY_CIDRS` 的这一项。
+
+**systemd 单元**（`/etc/systemd/system/amber.service`）：
+
+```ini
+[Unit]
+Description=Amber
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=amber
+Group=amber
+WorkingDirectory=/opt/amber
+Environment=AMBER_MODE=server
+Environment=AMBER_HOST=127.0.0.1
+Environment=AMBER_PORT=3000
+Environment=AMBER_PUBLIC_ORIGIN=https://amber.example.com
+Environment=AMBER_TRUSTED_PROXY_CIDRS=127.0.0.1/32
+Environment=AMBER_DATA_DIR=/var/lib/amber
+Environment=AMBER_BIN_DIR=/opt/amber/.amber-tools/bin
+ExecStart=/usr/bin/node /opt/amber/dist/server/server.js
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/amber
+# 私网、运营商 NAT、链路本地（含云元数据 169.254.169.254）与 IPv6 本地网段
+IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 fc00::/7 fe80::/10
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now amber
+```
+
+`IPAddressDeny=` 作用于整个服务，Amber 启动的 yt-dlp、FFmpeg、Deno 子进程同样受限，作为 Amber 自身出网策略之外的第二道防线。它的边界：
+
+- 它挡的是私网与云元数据地址；本机回环（`127.0.0.0/8`、`::1`）没有禁止，因为 Caddy 要经回环连接 Amber。所以本机回环上的其它服务不在保护范围内，不要在同一台机器的回环上运行没有鉴权的敏感服务。
+- 服务器的 DNS 解析器如果是私网地址（看 `/etc/resolv.conf`；`127.0.0.53` 之类的回环地址不受影响），要加一行 `IPAddressAllow=<解析器地址>`，否则 Amber 无法解析域名。
+- 要访问内网的自建模型服务时，除了在设置的「出网白名单」里添加它的地址，还要在这里加 `IPAddressAllow=<该服务的地址>`。`IPAddressAllow=` 优先于 `IPAddressDeny=`。
+- 视频缓存缺省放在数据目录下的 `media`。要在「功能设置 › 存储 › 本地缓存」把它改到别的磁盘时，先建好目标文件夹并交给 `amber` 用户（`sudo install -d -o amber -g amber -m 700 /srv/amber-cache`），再在 `ReadWritePaths=` 里追加这个路径（空格分隔）并重启服务，否则 `ProtectSystem=strict` 会让 Amber 无法写入。
+- 这项限制依赖内核的 cgroup BPF 支持，部分容器类 VPS 不支持。部署后验证：
+
+```sh
+# 确认配置已加载
+systemctl show amber -p IPAddressDeny
+# 在同样限制下访问一个私网地址与云元数据地址：应立即失败（通常提示 Operation not permitted），而不是等到超时或成功
+sudo systemd-run --wait --pipe -p IPAddressDeny="10.0.0.0/8 169.254.0.0/16" curl -sS -m 5 http://10.0.0.1/ http://169.254.169.254/
+```
+
+**首个账号**：用浏览器打开 `https://amber.example.com/setup`，填入服务日志里的一次性 setup token：
+
+```sh
+sudo journalctl -u amber --no-pager | grep 'setup token'
+```
+
+token 有效 30 分钟、只能用一次；过期后重启服务会生成新的。请经正式域名打开 `/setup`：经 SSH 端口转发等其它地址打开时，提交会被拒绝。
+
+**平台登录**：服务器上可用的方式如下。平台是否限制来自服务器 IP 的访问与 Amber 无关，部署后需要实测。
+
+| 平台 | 服务器上可用的方式 |
+|---|---|
+| Bilibili | 扫码、粘贴 cookie |
+| YouTube | 粘贴 cookie |
+| 小红书 | 粘贴 cookie |
+| 抖音 | 不需要登录 |
+
+#### 运维
+
+**忘记密码**：停止服务，在本机终端运行 `reset-password`（必须明确给出数据目录；服务运行时会拒绝），再启动：
+
+```sh
+sudo systemctl stop amber
+sudo -u amber /usr/bin/node /opt/amber/dist/server/server.js reset-password --data-dir /var/lib/amber
+sudo systemctl start amber
+```
+
+重置后所有已登录的设备都需要重新登录。
+
+**备份与恢复**：停止服务后整目录拷贝，其中包括数据库、媒体文件与密钥目录 `secrets/`：
+
+```sh
+sudo systemctl stop amber
+sudo tar -C /var/lib -czpf amber-$(date +%Y%m%d).tar.gz amber
+sudo systemctl start amber
+```
+
+恢复就是停止服务、把整个目录放回原处（属主为 `amber`）、再启动。可以先把备份解压到另一个目录、以它为数据目录启动一个临时实例，确认能登录、内容完整，以此验证备份可用。
+
+也可以在网页的「设置 → 备份与恢复」里导出备份：服务器先在数据目录的临时区生成 `.amberbackup` 文件，完成后点「下载」保存到本机；文件整份下载完成后或 1 小时后从服务器删除。这种备份与客户端的备份一样，不含密码、API Key、平台登录状态与主密钥，未加密。恢复要替换整个资料库，只能在服务器上停止服务后进行，且只接受服务端导出的备份（客户端与服务端之间迁移资料用内容包）：
+
+```sh
+sudo systemctl stop amber
+sudo install -d -o amber -g amber -m 0700 /var/lib/amber-restored
+sudo -u amber /usr/bin/node /opt/amber/dist/server/server.js restore apply --mode server --archive <备份文件> --data-dir /var/lib/amber-restored
+sudo -u amber /usr/bin/node /opt/amber/dist/server/server.js reset-password --data-dir /var/lib/amber-restored
+```
+
+然后把 systemd 单元里的 `AMBER_DATA_DIR` 改为 `/var/lib/amber-restored`，执行 `sudo systemctl daemon-reload` 后再启动。恢复后需要重新填写 API Key、重新登录平台账号。
+
+主密钥默认保存在 `secrets/master.key`（若改用环境变量 `AMBER_SECRET_KEY` 提供，它不在数据目录里，需要另外保管）。主密钥丢失后内容仍在，但加密保存的凭据无法读取，需要重新填写：模型服务与转录服务的 API Key、联网搜索的密钥，以及各平台的登录状态。
+
+**升级**：停止服务，更新源码后重新执行 `pnpm install --frozen-lockfile` 与 `pnpm build`（Runtime Assets 版本变化时再执行 `pnpm setup:tools`），再启动；升级前先做一次备份。从多用户的旧版本升级时，先在 0.9.2 里删到只剩一个账号，否则新版本会拒绝启动并列出多余的账号。
+
+**注意**：
+
+- 同一个数据目录只能运行一个实例，数据目录应放在本地磁盘上。
+- 不要给服务端配置 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 之类的出网代理环境变量。
+
+**可选防护**：
+
+在 Caddy 里只允许指定的来源地址访问：
+
+```caddyfile
+amber.example.com {
+	@outside not remote_ip 203.0.113.0/24
+	respond @outside 403
+	reverse_proxy 127.0.0.1:3000
+}
+```
+
+或用 fail2ban 封禁反复输错密码的来源。Amber 每次密码校验失败会在服务日志里记一条带来源 IP 的记录（不含用户名与密码）：
+
+```ini
+# /etc/fail2ban/filter.d/amber.conf
+[Definition]
+failregex = ^(?=.*"msg":"login_failed").*"ip":"<HOST>"
+
+# /etc/fail2ban/jail.d/amber.conf
+[amber]
+enabled = true
+backend = systemd
+journalmatch = _SYSTEMD_UNIT=amber.service
+filter = amber
+port = http,https
+maxretry = 10
+findtime = 10m
+bantime = 1h
+```
 
 ## 许可证
 

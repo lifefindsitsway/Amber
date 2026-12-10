@@ -29,7 +29,6 @@ export const shell = {
     theme: "主题",
     language: "界面语言",
     changePassword: "修改密码",
-    admin: "系统管理",
     about: "关于 Amber",
     logout: "登出",
     version: "v{{version}}",
@@ -55,6 +54,8 @@ export const shell = {
       autoCheck: "启动时自动检查更新",
       manualDownload: "手动下载（备用路径）",
       manualDownloadHint: "在浏览器中打开发布页下载安装包；只是备用途径，不能代替修复网络问题。",
+      releaseNotes: "查看升级说明",
+      serverHint: "服务端不在网页里下载或安装更新，请按部署说明在服务器上手动升级。",
     },
   },
   omnibox: {
@@ -311,6 +312,8 @@ export const shell = {
     updateLater: "稍后",
     updateBackupFirst: "先导出备份",
     updateBackupHint: "升级不会删除任何数据；安装前建议先导出一份备份。",
+    updateServerHint: "服务端不在网页里下载或安装更新，请按部署说明在服务器上手动升级。升级不会删除任何数据，升级前建议先导出一份备份。",
+    updateReleaseNotes: "查看升级说明",
     updateDownloading: "正在下载 {{progress}}",
     updateProgressOf: "{{percent}}%（{{downloaded}} / {{total}}）",
     updateRetrying: "网络中断，正在接着下载（第 {{attempt}} 次）",
@@ -325,6 +328,7 @@ export const shell = {
       unreachable: {
         title: "连不上 GitHub",
         body: "Amber 的更新来自 GitHub，请确认网络可用后重试。",
+        bodyServer: "服务器没能从 GitHub 读到发布信息，请确认服务器能访问 GitHub（需要时配置网络代理）后重试。",
       },
       server: {
         title: "GitHub 暂时没有返回安装包",

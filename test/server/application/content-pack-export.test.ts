@@ -250,19 +250,6 @@ describe("ContentPackExportService", () => {
     expect(await codeOf(() => service.start(alice, { selection, grant: env.grant(target, "pack_output") }))).toBeUndefined();
   });
 
-  it("server mode: a user at the storage limit is refused at the start; a pack too large for the rest fails the job", async () => {
-    const env = setup();
-    env.engine.script.build = sampleBuild(env.outside, { mediaBytes: 64 * 1024 }).build;
-    const owner = principal("alice", "server");
-    const full = env.exports("server", { quota: { usage: async () => ({ usedBytes: 1024 ** 3, storageLimitGB: 1 }) } });
-    expect(await codeOf(() => full.start(owner, { selection }))).toBe("storage_quota_exceeded");
-    expect(env.slots.holder("alice")).toBeUndefined();
-    const nearlyFull = env.exports("server", { quota: { usage: async () => ({ usedBytes: 1024 ** 3 - 1024, storageLimitGB: 1 }) } });
-    const { jobId } = await nearlyFull.start(owner, { selection });
-    await until(() => nearlyFull.get(owner, jobId).status !== "running");
-    expect(nearlyFull.get(owner, jobId)).toMatchObject({ status: "failed", error: { code: "storage_quota_exceeded" } });
-    expect(existsSync(join(env.workDir, "exports", jobId))).toBe(false);
-  });
 });
 
 describe("ContentPackExportService over a library: cover copies", () => {

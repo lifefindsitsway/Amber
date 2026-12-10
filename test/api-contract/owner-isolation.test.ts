@@ -137,7 +137,7 @@ const MATRIX: Record<string, Entry> = {
     reason: "lists the caller's Contents; filters naming A's resources find nothing",
     requests: (ids) => [get("/api/contents"), get("/api/contents?uncollected=1"), get(`/api/contents?collectionId=${ids.collectionId}`)],
   },
-  "POST /api/contents/upload": { kind: "self", reason: "creates the caller's own Content (multipart only; quota and isolation covered by the upload tests)" },
+  "POST /api/contents/upload": { kind: "self", reason: "creates the caller's own Content (multipart only; isolation covered by the upload tests)" },
   "GET /api/contents/:id": owned((ids) => [get(`/api/contents/${ids.contentId}`)]),
   "PATCH /api/contents/:id": owned((ids) => [
     { method: "PATCH", url: `/api/contents/${ids.contentId}`, payload: { title: "taken" } },
@@ -340,6 +340,9 @@ const MATRIX: Record<string, Entry> = {
   "GET /api/figures/:fid/image": owned((ids) => [get(`/api/figures/${ids.figureId}/image`)]),
   "GET /api/contents/:id/danmaku": owned((ids) => [get(`/api/contents/${ids.contentId}/danmaku`)]),
   "POST /api/contents/:id/danmaku/fetch": owned((ids) => [{ method: "POST", url: `/api/contents/${ids.contentId}/danmaku/fetch` }]),
+  "POST /api/contents/:id/stream-session": owned((ids) => [{ method: "POST", url: `/api/contents/${ids.contentId}/stream-session` }]),
+  "GET /api/contents/:id/stream": owned((ids) => [{ method: "GET", url: `/api/contents/${ids.contentId}/stream?play=${ids.contentId}`, headers: { range: "bytes=0-9" } }]),
+  "HEAD /api/contents/:id/stream": owned((ids) => [{ method: "HEAD", url: `/api/contents/${ids.contentId}/stream?play=${ids.contentId}` }]),
   "GET /api/content-packs/active": { kind: "self", reason: "the caller's own running jobs", requests: () => [get("/api/content-packs/active")] },
   "POST /api/content-packs/export-plan": owned((ids) => [{ method: "POST", url: "/api/content-packs/export-plan", payload: { contentIds: [ids.contentId], collectionId: ids.collectionId } }]),
   "POST /api/content-packs/exports": owned((ids) => [
@@ -475,7 +478,6 @@ const MATRIX: Record<string, Entry> = {
     ],
   },
   "GET /api/usage/cache-observed": { kind: "self", reason: "the caller's own models", requests: () => [get("/api/usage/cache-observed")] },
-  "GET /api/storage": { kind: "self", reason: "the caller's own stored bytes and limit", requests: () => [get("/api/storage")] },
   "GET /api/platform-accounts": { kind: "self", reason: "the caller's own accounts", requests: () => [get("/api/platform-accounts")] },
   "PUT /api/platform-accounts/:platform/cookies": { kind: "self", reason: "the caller's own account of a platform (not sent: it stores a credential)" },
   "POST /api/platform-accounts/:platform/check": { kind: "self", reason: "checks the caller's own account upstream (not sent: it would go online)" },
@@ -489,15 +491,29 @@ const MATRIX: Record<string, Entry> = {
   "GET /api/media/:assetId": owned((ids) => [{ method: "GET", url: `/api/media/${ids.assetId}`, headers: { range: "bytes=0-9" } }, get(`/api/media/${ids.assetId}`)]),
   "HEAD /api/media/:assetId": owned((ids) => [{ method: "HEAD", url: `/api/media/${ids.assetId}` }]),
   "DELETE /api/media/:assetId": owned((ids) => [{ method: "DELETE", url: `/api/media/${ids.assetId}` }]),
+  "GET /api/media/:assetId/download": owned((ids) => [{ method: "GET", url: `/api/media/${ids.assetId}/download`, headers: { range: "bytes=0-9" } }, get(`/api/media/${ids.assetId}/download`)]),
+  "HEAD /api/media/:assetId/download": owned((ids) => [{ method: "HEAD", url: `/api/media/${ids.assetId}/download` }]),
+  "GET /api/contents/:id/cache-media/qualities": owned((ids) => [get(`/api/contents/${ids.contentId}/cache-media/qualities`)]),
+  "POST /api/contents/:id/cache-media/inspect": owned((ids) => [{ method: "POST", url: `/api/contents/${ids.contentId}/cache-media/inspect`, payload: {} }]),
+  "POST /api/contents/:id/cache-media": owned((ids) => [{ method: "POST", url: `/api/contents/${ids.contentId}/cache-media`, payload: {} }]),
+  "POST /api/contents/:id/burn": owned((ids) => [
+    { method: "POST", url: `/api/contents/${ids.contentId}/burn`, payload: { mode: "original", revisionId: ids.asrRevisionId } },
+  ]),
+  "GET /api/media/burn-outputs": { kind: "self", reason: "the caller's own burn products", requests: () => [get("/api/media/burn-outputs")] },
+  "GET /api/media/cache-location": { kind: "admin" },
+  "PUT /api/media/cache-location": { kind: "admin" },
+  "POST /api/media/cache-location/holds/:assetId/keep": { kind: "admin" },
+  "POST /api/media/cache-location/holds/:assetId/restore": { kind: "admin" },
   "POST /api/admin/credentials/reset": { kind: "admin" },
-  "GET /api/admin/users": { kind: "admin" },
-  "POST /api/admin/users": { kind: "admin" },
-  "PATCH /api/admin/users/:id": { kind: "admin" },
-  "POST /api/admin/users/:id/reset-password": { kind: "admin" },
-  "DELETE /api/admin/users/:id": { kind: "admin" },
-  "GET /api/admin/storage": { kind: "admin" },
   "GET /api/admin/network-allowlist": { kind: "admin" },
   "PUT /api/admin/network-allowlist": { kind: "admin" },
+  "POST /api/backup/estimate": { kind: "admin" },
+  "POST /api/backup/exports": { kind: "admin" },
+  "GET /api/backup/exports/:id": { kind: "admin" },
+  "POST /api/backup/exports/:id/cancel": { kind: "admin" },
+  "GET /api/backup/exports/:id/file": { kind: "admin" },
+  "HEAD /api/backup/exports/:id/file": { kind: "admin" },
+  "GET /api/system/update-check": { kind: "admin" },
 };
 
 /** Administration requests aimed at A: a refusal must come before anything is read or changed. */
@@ -506,10 +522,8 @@ function adminRequests(key: string, ids: AliceIds): StackRequest[] {
   const url = path.replace(":id", ids.userId);
   const payloads: Record<string, unknown> = {
     "PATCH /api/instance-settings": { concurrencyPipeline: 3 },
-    "POST /api/admin/users": { username: "mallory", password: "placeholder-password", role: "admin" },
-    "PATCH /api/admin/users/:id": { status: "suspended" },
-    "POST /api/admin/users/:id/reset-password": { newPassword: "placeholder-password" },
     "PUT /api/admin/network-allowlist": { origins: ["http://10.0.0.5"] },
+    "PUT /api/media/cache-location": { useDefault: true },
   };
   return [{ method, url, ...(key in payloads ? { payload: payloads[key] } : {}) }];
 }
@@ -813,7 +827,8 @@ describe("user B against every server route holding user A's ids", () => {
       } else if (entry.kind === "admin") {
         for (const request of adminRequests(key, ids)) {
           const response = await stack.send(request, bobCookie);
-          if (response.statusCode !== 403 || (response.json() as { error?: { class?: string } }).error?.class !== "forbidden") {
+          const errorClass = request.method === "HEAD" ? "forbidden" : (response.json() as { error?: { class?: string } }).error?.class;
+          if (response.statusCode !== 403 || errorClass !== "forbidden") {
             deviations.push(`${request.method} ${request.url} → ${response.statusCode} ${response.body.slice(0, 200)}`);
           }
         }

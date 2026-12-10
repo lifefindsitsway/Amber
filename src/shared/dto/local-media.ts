@@ -130,9 +130,14 @@ export const cacheLocationDtoSchema = z
   .strict();
 export type CacheLocationDto = z.infer<typeof cacheLocationDtoSchema>;
 
-/** `PUT /api/media/cache-location` [client]: a shell-signed `cache_dir` directory, or back to the data directory. */
+/**
+ * `PUT /api/media/cache-location`: the desktop client sends a shell-signed `cache_dir` directory,
+ * the server mode a folder on the server typed by the user (`folder`); both can go back to the
+ * data directory.
+ */
 export const cacheLocationPutSchema = z.union([
   z.object({ path: localPathSchema, grant: fileGrantSchema }).strict(),
+  z.object({ folder: localPathSchema }).strict(),
   z.object({ useDefault: z.literal(true) }).strict(),
 ]);
 export type CacheLocationPut = z.infer<typeof cacheLocationPutSchema>;

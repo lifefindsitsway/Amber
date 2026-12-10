@@ -6,6 +6,13 @@ import { amberError } from "./errors.ts";
  * benchmarking, multicast and reserved space, plus the cloud metadata address. IPv4-mapped
  * (`::ffff:0:0/96`) and NAT64 (`64:ff9b::/96`) addresses are judged by their embedded
  * IPv4 address instead (see `EMBEDDED_IPV4_PREFIXES`).
+ *
+ * Other IPv6 ranges that carry or translate an IPv4 address, or are not globally routed,
+ * are refused whole rather than decoded: 6to4 (`2002::/16`), the IETF protocol block with
+ * Teredo (`2001::/23`), IPv4-compatible addresses (`::/96`), local-use NAT64
+ * (`64:ff9b:1::/48`), discard-only (`100::/64`) and deprecated site-local (`fec0::/10`).
+ * Where the embedded IPv4 address sits differs per mechanism (Teredo even obfuscates it),
+ * so judging them by their low 32 bits would let a private address through.
  */
 export const FORBIDDEN_ADDRESS_RANGES: readonly string[] = [
   "0.0.0.0/8",
@@ -29,6 +36,12 @@ export const FORBIDDEN_ADDRESS_RANGES: readonly string[] = [
   "ff00::/8",
   "2001:db8::/32",
   "fd00:ec2::254/128",
+  "2002::/16",
+  "2001::/23",
+  "::/96",
+  "64:ff9b:1::/48",
+  "100::/64",
+  "fec0::/10",
 ];
 
 /** IPv6 prefixes whose low 32 bits carry an IPv4 address that decides the verdict. */

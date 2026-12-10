@@ -1,7 +1,8 @@
 /**
  * Content-Security-Policy of the SPA: one base shared by both run modes,
  * plus the sources only the desktop WebView needs (Tauri IPC, the sidecar on loopback, the
- * asset protocol for local media) or only the server needs (same-origin media and blobs).
+ * asset protocol for local media) or only the server needs (same-origin media and blobs, and
+ * the limits on framing, `<base>` and form targets).
  * `tauri.conf.json` must state exactly `base + localExtra`; the server sends
  * `base + serverExtra` on every response.
  */
@@ -20,11 +21,21 @@ export const CSP_BASE: CspDirectives = {
 
 export const CSP_LOCAL_EXTRA: CspDirectives = {
   "connect-src": ["ipc:", "http://ipc.localhost", "http://127.0.0.1:*"],
-  "media-src": ["asset:", "http://asset.localhost"],
+  "media-src": ["asset:", "http://asset.localhost", "http://127.0.0.1:*"],
 };
 
+/**
+ * Server-only, besides same-origin media: no other site may frame Amber (clickjacking), and
+ * no injected `<base>` or form may redirect relative URLs or submissions elsewhere.
+ * `frame-ancestors` is about who embeds Amber, not what Amber embeds (`frame-src`). The
+ * desktop WebView loads only Amber's own bundled pages, which no web page can reach to
+ * frame, so its policy does without these.
+ */
 export const CSP_SERVER_EXTRA: CspDirectives = {
   "media-src": ["'self'", "blob:"],
+  "frame-ancestors": ["'none'"],
+  "base-uri": ["'none'"],
+  "form-action": ["'self'"],
 };
 
 /** Union per directive, sources in order of first appearance. */

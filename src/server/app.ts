@@ -5,6 +5,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import type { RunMode } from "../shared/enums.ts";
 import { createLogger, httpLoggerOptions } from "./adapters/logger/index.ts";
 import type { AdminService } from "./application/admin.ts";
+import type { UpdateCheckService } from "./application/update-check.ts";
 import type { AsrProfileService } from "./application/asr-profile.ts";
 import type { AuthService } from "./application/auth.ts";
 import type { CacheHoldService } from "./application/cache-holds.ts";
@@ -30,6 +31,7 @@ import type { MediaAssetService } from "./application/media-assets.ts";
 import type { NoteService } from "./application/notes.ts";
 import type { FigureService } from "./application/figures.ts";
 import type { DanmakuService } from "./application/danmaku.ts";
+import type { ContentStreamService } from "./application/content-stream.ts";
 import type { ContentPackExportService } from "./application/content-pack-export.ts";
 import type { ContentPackImportService } from "./application/content-pack-import.ts";
 import type { SpeakerService } from "./application/speakers.ts";
@@ -46,7 +48,6 @@ import type { ProviderService } from "./application/providers.ts";
 import type { RetranscribeService } from "./application/retranscribe.ts";
 import type { SearchService } from "./application/search.ts";
 import type { SettingsService } from "./application/settings.ts";
-import type { StorageQuota } from "./application/storage-quota.ts";
 import type { SummaryService } from "./application/summaries.ts";
 import type { SummaryTemplateService } from "./application/summary-templates.ts";
 import type { PromptService } from "./application/prompts.ts";
@@ -65,6 +66,7 @@ import { registerAuthRoutes } from "./api/routes/auth.ts";
 import { registerSetupRoutes } from "./api/routes/setup.ts";
 import { installErrorHandling } from "./api/errors.ts";
 import { installSecurityHeaders, registerWebHosting, spaFallback } from "./api/web-hosting.ts";
+import { isPublicDeployment } from "./deployment.ts";
 import { registerAdminRoutes } from "./api/routes/admin.ts";
 import { registerAsrProfileRoutes } from "./api/routes/asr-profiles.ts";
 import { registerChapterRoutes } from "./api/routes/chapters.ts";
@@ -73,16 +75,17 @@ import { registerFontRoutes, type BundledReaderFonts, type BundledSubtitleFont }
 import { registerHighlightRoutes } from "./api/routes/highlights.ts";
 import { registerTranslationRoutes } from "./api/routes/translations.ts";
 import { registerChatRoutes } from "./api/routes/chat.ts";
-import { registerClientMediaRoutes } from "./api/routes/client-media.ts";
+import { registerBurnRoutes, registerCacheMediaRoutes, registerLocalMediaRoutes } from "./api/routes/client-media.ts";
 import { registerCollectionRoutes } from "./api/routes/collections.ts";
 import { registerContentTrashRoutes } from "./api/routes/content-trash.ts";
 import { registerContentRoutes, registerLocalFileRoute, registerUploadRoute } from "./api/routes/contents.ts";
 import { registerSubtitleRoutes } from "./api/routes/subtitles.ts";
 import { registerInstanceSettingsRoutes } from "./api/routes/instance-settings.ts";
-import { registerMediaDeleteRoute, registerMediaPlaybackRoutes } from "./api/routes/media.ts";
+import { registerMediaDeleteRoute, registerMediaDownloadRoutes, registerMediaPlaybackRoutes } from "./api/routes/media.ts";
 import { registerNoteRoutes } from "./api/routes/notes.ts";
 import { registerFigureRoutes } from "./api/routes/figures.ts";
 import { registerDanmakuRoutes } from "./api/routes/danmaku.ts";
+import { registerContentStreamRoutes, streamTicketPrincipal } from "./api/routes/content-stream.ts";
 import { registerContentPackRoutes } from "./api/routes/content-packs.ts";
 import { registerCoverBackfillRoutes } from "./api/routes/covers.ts";
 import { registerSpeakerRoutes } from "./api/routes/speakers.ts";
@@ -94,12 +97,11 @@ import { registerSettingsRoutes } from "./api/routes/settings.ts";
 import { registerSummaryRoutes } from "./api/routes/summaries.ts";
 import { registerSummaryTemplateRoutes } from "./api/routes/summary-templates.ts";
 import { registerPromptRoutes } from "./api/routes/prompts.ts";
-import { registerSystemRoutes } from "./api/routes/system.ts";
+import { registerSystemRoutes, registerUpdateCheckRoute } from "./api/routes/system.ts";
 import { registerTaskRoutes } from "./api/routes/tasks.ts";
 import { registerTerminologyRoutes } from "./api/routes/terminology.ts";
 import { registerTranscriptRoutes } from "./api/routes/transcripts.ts";
 import { registerTrashRoutes } from "./api/routes/trash.ts";
-import { registerStorageRoutes } from "./api/routes/storage.ts";
 import { registerUsageRoutes } from "./api/routes/usage.ts";
 import { registerWebSearchRoutes } from "./api/routes/web-search.ts";
 import { registerNetworkRoutes } from "./api/routes/network.ts";
@@ -200,6 +202,8 @@ export interface AppDeps {
   figures?: FigureService;
   /** Danmaku snapshots of platform videos. */
   danmaku?: DanmakuService;
+  /** Online play of relayed platform streams. */
+  contentStream?: ContentStreamService;
   /** Content pack export and import. */
   contentPacks?: { exports: ContentPackExportService; imports: ContentPackImportService };
   /** Speaker identities of a Content and their photos. */
@@ -210,20 +214,20 @@ export interface AppDeps {
   localImport?: LocalImportService;
   /** Subtitle previews before an import; the local-file preview exists only in local mode. */
   subtitleImport?: SubtitleImportService;
-  /** Server mode: `GET /api/storage`. */
-  storageQuota?: StorageQuota;
   media?: MediaAssetService;
-  /** Local mode: the `[client]` cache-media and burn Tasks. */
+  /** The cache-media Tasks (both modes) and the burn Tasks. */
   clientMedia?: ClientMediaTaskService;
   /** Local mode: relinking a moved local file. */
   relink?: RelinkService;
-  /** Local mode: the video cache location and its move. */
+  /** The video cache location (both modes); moving it is local mode only. */
   cacheRoot?: CacheRootService;
-  /** Local mode: interrupted cache replacements waiting for the user. */
+  /** Interrupted cache replacements waiting for the user. */
   cacheHolds?: CacheHoldService;
   /** Local mode: the maintenance state before an update install and the activity summary. */
   maintenance?: Maintenance;
-  /** Local mode: backup export and restore readiness. */
+  /** Server mode: the administrator's check of the release feed, `GET /api/system/update-check`. */
+  updateCheck?: UpdateCheckService;
+  /** Backup export (both modes) and, in local mode, restore readiness. */
   backup?: { backupExport: BackupExportService; restoreReadiness: RestoreReadinessService };
   version: string;
   log: AppLogOptions | false;
@@ -274,7 +278,7 @@ export async function buildApp(deps: AppDeps): Promise<BuiltApp> {
   }
   if (deps.mode === "server") {
     // Before authentication, so rejections carry the headers too.
-    installSecurityHeaders(app);
+    installSecurityHeaders(app, { hsts: deps.serverAuth !== undefined && isPublicDeployment(deps.serverAuth.publicOrigin) });
   }
   const serverAuth = deps.mode === "server" ? deps.serverAuth : undefined;
   if (serverAuth !== undefined) {
@@ -285,7 +289,7 @@ export async function buildApp(deps: AppDeps): Promise<BuiltApp> {
     app,
     deps.auth,
     serverAuth === undefined
-      ? { mode: "local" }
+      ? { mode: "local", ...(deps.contentStream === undefined ? {} : { ticketPrincipal: streamTicketPrincipal(deps.contentStream) }) }
       : {
           mode: "server",
           publicOrigin: serverAuth.publicOrigin,
@@ -311,6 +315,9 @@ export async function buildApp(deps: AppDeps): Promise<BuiltApp> {
     ...(serverAuth === undefined ? {} : { describe: (principal) => serverAuth.service.me(principal) }),
     ...(maintenance === undefined ? {} : { maintenance }),
   });
+  if (deps.mode === "server" && deps.updateCheck !== undefined) {
+    registerUpdateCheckRoute(app, { updateCheck: deps.updateCheck });
+  }
   registerAuthRoutes(app, {
     mode: deps.mode,
     ...(serverAuth === undefined
@@ -404,6 +411,9 @@ export async function buildApp(deps: AppDeps): Promise<BuiltApp> {
   if (deps.danmaku !== undefined) {
     registerDanmakuRoutes(app, { danmaku: deps.danmaku });
   }
+  if (deps.contentStream !== undefined) {
+    registerContentStreamRoutes(app, { contentStream: deps.contentStream });
+  }
   if (deps.coverBackfill !== undefined) {
     registerCoverBackfillRoutes(app, { coverBackfill: deps.coverBackfill });
   }
@@ -446,29 +456,27 @@ export async function buildApp(deps: AppDeps): Promise<BuiltApp> {
   if (deps.subtitleImport !== undefined) {
     registerSubtitleRoutes(app, { subtitleImport: deps.subtitleImport, local: deps.mode === "local" });
   }
-  if (deps.storageQuota !== undefined) {
-    registerStorageRoutes(app, { quota: deps.storageQuota });
-  }
   if (deps.media !== undefined) {
     if (deps.mode === "server") {
       registerMediaPlaybackRoutes(app, { media: deps.media });
+      registerMediaDownloadRoutes(app, { media: deps.media });
     }
     registerMediaDeleteRoute(app, { media: deps.media });
-    if (deps.mode === "local" && deps.clientMedia !== undefined && deps.relink !== undefined) {
-      registerClientMediaRoutes(app, {
-        clientMedia: deps.clientMedia,
-        media: deps.media,
-        relink: deps.relink,
-        ...(deps.cacheRoot === undefined ? {} : { cacheRoot: deps.cacheRoot }),
-        ...(deps.cacheHolds === undefined ? {} : { cacheHolds: deps.cacheHolds }),
-      });
+    if (deps.clientMedia !== undefined && deps.cacheRoot !== undefined && deps.cacheHolds !== undefined) {
+      registerCacheMediaRoutes(app, { clientMedia: deps.clientMedia, cacheRoot: deps.cacheRoot, cacheHolds: deps.cacheHolds });
+    }
+    if (deps.clientMedia !== undefined) {
+      registerBurnRoutes(app, { clientMedia: deps.clientMedia, media: deps.media });
+    }
+    if (deps.mode === "local" && deps.relink !== undefined) {
+      registerLocalMediaRoutes(app, { media: deps.media, relink: deps.relink });
     }
   }
   if (deps.admin !== undefined) {
     registerAdminRoutes(app, { admin: deps.admin, mode: deps.mode });
   }
-  if (deps.mode === "local" && deps.backup !== undefined) {
-    registerBackupRoutes(app, deps.backup);
+  if (deps.backup !== undefined) {
+    registerBackupRoutes(app, { mode: deps.mode, ...deps.backup });
   }
   deps.extraRoutes?.(app);
   if (webRoot !== undefined) {

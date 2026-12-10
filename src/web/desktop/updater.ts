@@ -2,6 +2,7 @@ import { createContext, createElement, useContext, useEffect, useSyncExternalSto
 import { z } from "zod";
 import { UPDATE_CHECK_TIMEOUT_MS } from "../../shared/defaults.ts";
 import { maintenanceDtoSchema } from "../../shared/dto/backup.ts";
+import { updateCheckDtoSchema } from "../../shared/dto/system.ts";
 import { ApiError, type ApiClient } from "../api/client.ts";
 import { useApi } from "../api/context.tsx";
 import { beginUpdateInstall, endUpdateInstall, updateDownload, updateInstall, type UpdateDownloadEvent } from "./bridge.ts";
@@ -11,11 +12,11 @@ export type { UpdateDownloadEvent } from "./bridge.ts";
 export type { UpdateFailure, UpdateFailureKind, UpdateStep } from "./update-failure.ts";
 
 /**
- * The desktop client's update controller: one per process, shared by
- * the prompt card and the about dialog. Check, download and install never overlap; nothing
- * is downloaded before the user asks; installing first takes the sidecar's maintenance
- * admission, then registers with the shell, then hands over to the installer, which ends
- * the app on Windows. The app never relaunches itself; the installer starts the new version
+ * The update controller: one per process, shared by the prompt card and the about dialog. In
+ * server mode only checking applies (see `serverUpdaterDeps`); the rest is the desktop
+ * client's. Check, download and install never overlap; nothing is downloaded before the user
+ * asks; installing first takes the sidecar's maintenance admission, then registers with the
+ * shell, then hands over to the installer, which ends the app on Windows. The app never relaunches itself; the installer starts the new version
  * once it has finished (the updater's default restart-after-install).
  */
 
@@ -337,6 +338,33 @@ export function defaultUpdaterDeps(client: ApiClient): UpdaterDeps {
   };
 }
 
+/** A found update in server mode: there is no shell resource behind it. */
+const NO_SHELL_RESOURCE = -1;
+
+function notInServerMode(): Promise<never> {
+  return Promise.reject(new Error("a server is upgraded by hand; the page never downloads or installs"));
+}
+
+/**
+ * Server mode: only the check, which the backend answers from the same feed
+ * (`GET /api/system/update-check`). The page never downloads or installs, so the other steps
+ * refuse; the update area and the card never offer them there.
+ */
+export function serverUpdaterDeps(client: ApiClient): UpdaterDeps {
+  return {
+    check: async () => {
+      const answer = await client.get("/api/system/update-check", updateCheckDtoSchema);
+      return answer.latest === undefined ? null : { version: answer.latest.version, body: answer.latest.notes, rid: NO_SHELL_RESOURCE };
+    },
+    download: notInServerMode,
+    install: notInServerMode,
+    requestMaintenance: notInServerMode,
+    releaseMaintenance: notInServerMode,
+    beginUpdateInstall: notInServerMode,
+    endUpdateInstall: notInServerMode,
+  };
+}
+
 const UpdaterContext = createContext<UpdateController>(updateController);
 
 /** Wires the process-wide controller to the current API client (re-pointed in place on sidecar restarts). */
@@ -344,7 +372,7 @@ export function UpdateProvider(props: { children: ReactNode; controller?: Update
   const client = useApi();
   const controller = props.controller ?? updateController;
   useEffect(() => {
-    if (controller === updateController || !controller.isConfigured()) controller.configure(defaultUpdaterDeps(client));
+    if (controller === updateController || !controller.isConfigured()) controller.configure(client.mode === "server" ? serverUpdaterDeps(client) : defaultUpdaterDeps(client));
   }, [client, controller]);
   return createElement(UpdaterContext.Provider, { value: controller }, props.children);
 }

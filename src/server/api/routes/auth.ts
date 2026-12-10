@@ -43,12 +43,20 @@ export function registerAuthRoutes(app: FastifyInstance, deps: { mode: RunMode; 
     return;
   }
 
+  // The two log lines below are what an external blocker (fail2ban and the like) matches:
+  // `login_failed` per failed password check and `login_blocked` once when a block starts,
+  // each with the client address as resolved through the trusted proxies. Never the
+  // username or the password.
   app.post("/api/auth/login", async (request, reply) => {
     const body = parseInput(loginRequestSchema, request.body, "body");
-    const keys = { username: rateLimitKey(body.username), ip: clientIpOf(request, server.clientIp) };
-    const retryAfterMs = server.limiter.check(keys);
-    if (retryAfterMs !== undefined) {
-      void reply.header("retry-after", String(Math.ceil(retryAfterMs / 1000)));
+    const ip = clientIpOf(request, server.clientIp);
+    const keys = { username: rateLimitKey(body.username), ip };
+    const refusal = server.limiter.check(keys);
+    if (refusal !== undefined) {
+      if (refusal.blockStarted) {
+        request.log.warn({ ip }, "login_blocked");
+      }
+      void reply.header("retry-after", String(Math.ceil(refusal.retryAfterMs / 1000)));
       throw amberError("rate_limited", "login attempts throttled");
     }
     try {
@@ -58,6 +66,7 @@ export function registerAuthRoutes(app: FastifyInstance, deps: { mode: RunMode; 
       return sendValidated(reply, 200, authMeDtoSchema, me);
     } catch (error) {
       if (isAmberError(error) && error.appError.code === "unauthenticated.bad_credentials") {
+        request.log.warn({ ip }, "login_failed");
         server.limiter.recordFailure(keys);
       }
       throw error;

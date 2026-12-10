@@ -1,40 +1,66 @@
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ShieldCheck, Sparkles } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { authMeDtoSchema } from "../../shared/dto/system.ts";
 import { resolveEndpoint } from "../api/client.ts";
 import { useApi, useTaskHub } from "../api/context.tsx";
+import { queryKeys } from "../api/queries.ts";
 import { Link } from "react-router";
 import { requestOpenTasks } from "../shell/task-panel.tsx";
-import { Button } from "../ui/button.tsx";
+import { Button, buttonClass } from "../ui/button.tsx";
 import { Modal } from "../ui/modal.tsx";
 import { Banner } from "../ui/notice.tsx";
 import { EVENT_SIDECAR_FAILED, EVENT_SIDECAR_RESTARTED, onShellEvent } from "./bridge.ts";
-import { downloadProgressLabel, UpdateFailureNotice } from "./update-failure-notice.tsx";
+import { downloadProgressLabel, releasePageUrl, UpdateFailureNotice } from "./update-failure-notice.tsx";
 import { parseUpdateNotes } from "./update-notes.ts";
 import { UpdateProvider, useBackupBusy, useUpdater, type UpdateController } from "./updater.ts";
 import { useDesktop } from "./use-desktop.ts";
 
 /**
- * Desktop-only wiring at the app root: following a restarted sidecar, the banner when it
+ * Desktop wiring at the app root: following a restarted sidecar, the banner when it
  * is gone for good, external links in the system browser, window fullscreen following the
- * page, and the update prompt. Renders nothing outside the desktop client.
+ * page, and the update prompt. In server mode only the update prompt, for the signed-in
+ * administrator; nothing else outside the desktop client.
  */
 export function DesktopIntegration(props: { updateController?: UpdateController } = {}) {
   const desktop = useDesktop();
+  const serverUpdates = useServerUpdates();
   const failed = useSidecarRecovery(desktop);
   useExternalLinks(desktop);
   useNativeFullscreen(desktop);
+  const controller = props.updateController === undefined ? {} : { controller: props.updateController };
   return (
     <>
       {failed ? <SidecarFailedBanner /> : null}
       {desktop ? (
-        <UpdateProvider {...(props.updateController === undefined ? {} : { controller: props.updateController })}>
+        <UpdateProvider {...controller}>
           <UpdatePrompt />
+        </UpdateProvider>
+      ) : serverUpdates ? (
+        <UpdateProvider {...controller}>
+          <ServerUpdatePrompt />
         </UpdateProvider>
       ) : null}
     </>
   );
+}
+
+/**
+ * Server mode: whether the update check may run, which is once the administrator is signed in
+ * with a usable password. Before that every check would be refused and spend the one automatic
+ * check of the page.
+ */
+function useServerUpdates(): boolean {
+  const client = useApi();
+  const server = client.mode === "server";
+  const me = useQuery({
+    queryKey: queryKeys.me,
+    queryFn: () => client.get("/api/auth/me", authMeDtoSchema, { authRedirect: false }),
+    staleTime: Infinity,
+    enabled: server,
+  });
+  return server && me.data?.role === "admin" && !me.data.mustChangePassword;
 }
 
 /**
@@ -153,20 +179,8 @@ function UpdatePrompt() {
   return (
     <>
       {visible ? (
-        <div
-          className="fixed right-5 bottom-5 z-50 flex max-h-[calc(100dvh-2.5rem)] w-[26rem] max-w-[calc(100vw-2.5rem)] flex-col overflow-hidden rounded-xl border border-line bg-surface text-sm text-ink shadow-2xl"
-          role="status"
-          data-testid="update-prompt"
-        >
-          <div className="flex shrink-0 items-center gap-3 px-5 pt-4 pb-3">
-            <span aria-hidden="true" className="flex size-8 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent">
-              <Sparkles size={16} />
-            </span>
-            <p className="min-w-0 flex-1 text-[15px] font-semibold">{t("shell.desktop.updateTitle")}</p>
-            <span className="shrink-0 rounded-full border border-accent/25 bg-accent-soft px-2 py-px text-[11px] font-semibold tracking-wide tabular-nums text-accent" data-testid="update-version">
-              v{update.version ?? ""}
-            </span>
-          </div>
+        <div className={UPDATE_CARD_CLASS} role="status" data-testid="update-prompt">
+          <UpdateCardHeader version={update.version} />
           {update.notes === undefined || update.notes.trim() === "" ? null : <UpdateNotes notes={update.notes} />}
           <div className="flex shrink-0 flex-col gap-2.5 border-t border-line bg-panel px-5 py-3">
             <p className="flex items-start gap-1.5 text-note text-muted">
@@ -207,6 +221,63 @@ function UpdatePrompt() {
       ) : null}
       <UpdateBlockedDialog />
     </>
+  );
+}
+
+const UPDATE_CARD_CLASS =
+  "fixed right-5 bottom-5 z-50 flex max-h-[calc(100dvh-2.5rem)] w-[26rem] max-w-[calc(100vw-2.5rem)] flex-col overflow-hidden rounded-xl border border-line bg-surface text-sm text-ink shadow-2xl";
+
+/** The card's title row: the found version beside the heading. */
+function UpdateCardHeader(props: { version: string | undefined }) {
+  const { t } = useTranslation();
+  return (
+    <div className="flex shrink-0 items-center gap-3 px-5 pt-4 pb-3">
+      <span aria-hidden="true" className="flex size-8 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent">
+        <Sparkles size={16} />
+      </span>
+      <p className="min-w-0 flex-1 text-[15px] font-semibold">{t("shell.desktop.updateTitle")}</p>
+      <span className="shrink-0 rounded-full border border-accent/25 bg-accent-soft px-2 py-px text-[11px] font-semibold tracking-wide tabular-nums text-accent" data-testid="update-version">
+        v{props.version ?? ""}
+      </span>
+    </div>
+  );
+}
+
+/**
+ * Server mode's update card, raised by the automatic check like the client's: the version and
+ * the notes, then the release page in place of downloading, since a server is upgraded by hand
+ * following its deployment guide. 「稍后」 hides it for this version until the page reloads.
+ */
+function ServerUpdatePrompt() {
+  const { t } = useTranslation();
+  const update = useUpdater();
+  const { controller } = update;
+  useEffect(() => {
+    void controller.autoCheck();
+  }, [controller]);
+  if (!update.prompt || update.status !== "available") return null;
+  return (
+    <div className={UPDATE_CARD_CLASS} role="status" data-testid="update-prompt">
+      <UpdateCardHeader version={update.version} />
+      {update.notes === undefined || update.notes.trim() === "" ? null : <UpdateNotes notes={update.notes} />}
+      <div className="flex shrink-0 flex-col gap-2.5 border-t border-line bg-panel px-5 py-3">
+        <p className="flex items-start gap-1.5 text-note text-muted" data-testid="update-server-hint">
+          <ShieldCheck aria-hidden="true" size={13} className="mt-[0.2em] shrink-0 text-ok" />
+          <span>{t("shell.desktop.updateServerHint")}</span>
+        </p>
+        <div className="flex flex-wrap justify-end gap-2">
+          <Link to="/settings/backup" className="inline-flex h-9 items-center rounded-md px-3 text-sm font-medium text-link hover:bg-sunken focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent" data-testid="update-backup-first">
+            {t("shell.desktop.updateBackupFirst")}
+          </Link>
+          <Button variant="ghost" onClick={() => controller.later()} data-testid="update-later">
+            {t("shell.desktop.updateLater")}
+          </Button>
+          <a href={releasePageUrl(update.version)} target="_blank" rel="noopener noreferrer" className={buttonClass("primary")} data-testid="update-release-notes">
+            {t("shell.desktop.updateReleaseNotes")}
+          </a>
+        </div>
+      </div>
+    </div>
   );
 }
 

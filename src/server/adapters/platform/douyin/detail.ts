@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { cacheQualityTier } from "../../../../shared/cache-file-name.ts";
-import { PLATFORM_TITLE_MAX_CHARS } from "../../../../shared/defaults.ts";
+import { ONLINE_STREAM_MAX_HEIGHT, PLATFORM_TITLE_MAX_CHARS } from "../../../../shared/defaults.ts";
 import { capDescription, classifyPlatformDescription, normalizeDescription } from "../../../domain/content-description.ts";
 import { amberError } from "../../../domain/errors.ts";
 import type {
@@ -425,6 +425,19 @@ export function streamFor(detail: DouyinDetail, target: { tier: number } | { max
     chosen = tiers.filter(([tier]) => tier <= target.maxHeight).at(-1) ?? tiers[0];
   }
   return chosen === undefined ? undefined : { ...chosen[1], tier: chosen[0] };
+}
+
+/**
+ * The stream online play takes: the highest tier within `ONLINE_STREAM_MAX_HEIGHT` among the
+ * combined H.264 streams that state their picture size. Unlike `streamFor` there is no
+ * fallback: `undefined` when none fits.
+ */
+export function onlineStreamOf(detail: DouyinDetail): (DouyinStream & { tier: number; height: number }) | undefined {
+  const chosen = [...streamsByTier(detail).entries()].filter(([tier]) => tier <= ONLINE_STREAM_MAX_HEIGHT).sort(([a], [b]) => a - b).at(-1);
+  if (chosen === undefined || chosen[1].height === undefined) {
+    return undefined;
+  }
+  return { ...chosen[1], tier: chosen[0], height: chosen[1].height };
 }
 
 /** A collection entry as the listing gives it, with title, duration and cover already known. */

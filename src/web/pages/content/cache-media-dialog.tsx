@@ -160,7 +160,7 @@ function cacheRowsOfInspection(caches: CacheMediaInspectDto["caches"]): CacheRow
 }
 
 /**
- * 「缓存本视频」 (desktop client): the user picks a video (the quality tier it is cached in)
+ * 「缓存本视频」 (the desktop client and the server mode): the user picks a video (the quality tier it is cached in)
  * or audio only and the file name, prefilled with the Content's display title. Each opening
  * probes the tiers the source currently offers once and lists only those; until the probe
  * answers a video cannot be started, and when it fails the general-purpose tiers are offered
@@ -512,7 +512,7 @@ function CacheMediaForm(props: {
       open
       onOpenChange={props.onOpenChange}
       title={t("contentView.cache.title")}
-      description={t("contentView.cache.hint")}
+      description={client.mode === "server" ? t("contentView.cache.hintServer") : t("contentView.cache.hint")}
       footer={
         <>
           {/* The primary button keeps its label while busy; what it waits for is said here. */}

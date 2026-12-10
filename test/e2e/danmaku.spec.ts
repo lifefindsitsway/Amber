@@ -91,7 +91,7 @@ test.describe("danmaku", () => {
     await page.goto(`/contents/${DANMAKU_CONTENT}`);
     const local = page.getByTestId("switch-player-local");
     await expect(local).toBeDisabled({ timeout: 20_000 });
-    await expect(local).toHaveAttribute("title", "没有视频缓存：在客户端缓存后，用内容包导入到这里即可播放");
+    await expect(local).toHaveAttribute("title", "缓存本视频后可切换到本地播放器");
   });
 
   test("the first opening fetches once; later only 「更新弹幕」 does, each outcome said in words, the cooldown shown", async ({ page }) => {

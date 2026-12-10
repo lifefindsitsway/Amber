@@ -10,6 +10,11 @@ export interface PlatformCapabilities {
   readonly loginSupported: boolean;
   /** The platform offers an embeddable player; without one a Content plays only from a local cache. */
   readonly onlinePlayer: boolean;
+  /**
+   * The server can relay the platform's video file to the built-in player (same origin, with
+   * Range), so a Content plays online without an embeddable player or a local cache.
+   */
+  readonly relayedStream: boolean;
   /** The canonical source link carries an access parameter that expires, so a copied link may stop opening. */
   readonly linkMayExpire: boolean;
   /** A single link is checked against the platform before import (video, not a video, cannot tell). */
@@ -19,10 +24,10 @@ export interface PlatformCapabilities {
 }
 
 export const PLATFORM_CAPABILITIES: Readonly<Record<Platform, PlatformCapabilities>> = {
-  bilibili: { loginSupported: true, onlinePlayer: true, linkMayExpire: false, importCheck: false, relatedCollection: true },
-  youtube: { loginSupported: true, onlinePlayer: true, linkMayExpire: false, importCheck: false, relatedCollection: false },
-  xiaohongshu: { loginSupported: true, onlinePlayer: false, linkMayExpire: true, importCheck: true, relatedCollection: false },
-  douyin: { loginSupported: false, onlinePlayer: false, linkMayExpire: false, importCheck: true, relatedCollection: true },
+  bilibili: { loginSupported: true, onlinePlayer: true, relayedStream: false, linkMayExpire: false, importCheck: false, relatedCollection: true },
+  youtube: { loginSupported: true, onlinePlayer: true, relayedStream: false, linkMayExpire: false, importCheck: false, relatedCollection: false },
+  xiaohongshu: { loginSupported: true, onlinePlayer: false, relayedStream: true, linkMayExpire: true, importCheck: true, relatedCollection: false },
+  douyin: { loginSupported: false, onlinePlayer: false, relayedStream: true, linkMayExpire: false, importCheck: true, relatedCollection: true },
 };
 
 export function platformCapabilities(platform: Platform): PlatformCapabilities {

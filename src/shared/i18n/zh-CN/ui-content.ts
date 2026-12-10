@@ -2,6 +2,7 @@
 export const contentView = {
   untitled: "未命名内容",
   publishedAt: "发布时间：{{time}}",
+  channel: "发布者：{{name}}",
   citation: {
     jump: "跳转",
     unresolved: "引用无法定位",
@@ -21,6 +22,7 @@ export const contentView = {
     playerLocalAudio: "本地缓存（仅音频）",
     cache: "缓存本视频",
     saveCache: "另存为",
+    download: "下载",
     collections: "管理合集",
     more: "更多操作",
     collapseMiddle: "收起中栏",
@@ -33,6 +35,7 @@ export const contentView = {
   player: {
     loading: "正在跳转…",
     trackingUnavailable: "实时游标、字幕跟随与当前句：登录客户端并缓存后可用",
+    trackingUnavailableServer: "实时游标、字幕跟随与当前句：缓存视频后可用",
     failed: "无法在此播放该视频",
     cacheToPlay: "缓存后播放",
     openOriginal: "在原平台打开",
@@ -40,12 +43,13 @@ export const contentView = {
     localClientOnly: "本地文件只能在 Amber 客户端中播放",
     localMissing: "找不到本地文件，重新关联后即可播放",
     notCached: "缓存本视频后可切换到本地播放器",
-    notCachedServer: "没有视频缓存：在客户端缓存后，用内容包导入到这里即可播放",
     none: "该内容没有可播放的来源",
     noOnlinePlayer: {
       reason: "{{platform}}的视频不能在 Amber 里在线播放",
-      cacheClientOnly: "缓存后播放只在 Amber 客户端中可用",
       linkMayExpire: "来源链接里的访问参数会过期，打不开时请在平台里重新分享",
+    },
+    stream: {
+      connecting: "正在连接{{platform}}…",
     },
     rate: "倍速",
     autoplay: "自动播放",
@@ -160,6 +164,7 @@ export const contentView = {
   cache: {
     title: "缓存本视频",
     hint: "下载到本机后可用本地播放器播放、精确跳转；缓存视频还可以烧录字幕。",
+    hintServer: "下载到服务器后可用本地播放器播放、精确跳转；缓存视频还可以烧录字幕。",
     type: "缓存内容",
     typeValue: {
       video: "视频（MP4，无 MP4 源时为 WebM）",
@@ -207,6 +212,7 @@ export const contentView = {
   },
   saveCache: {
     menu: "选择要另存的缓存",
+    downloadMenu: "选择要下载的缓存",
     video: "视频 {{quality}}：{{name}}",
     audio: "音频：{{name}}",
     saved: "已保存到 {{path}}",
@@ -219,6 +225,7 @@ export const contentView = {
   burn: {
     title: "导出字幕视频",
     hint: "把字幕写进一个新的视频文件；完成后会请你选择保存位置。",
+    hintServer: "把字幕写进一个新的视频文件；完成后可以直接下载，文件也会保留在「功能设置 › 存储」中。",
     originalRevision: "原文版本",
     sourceVideo: "源视频",
     sourceVideoLabel: "{{kind}} · {{format}} · {{size}}",
@@ -228,6 +235,7 @@ export const contentView = {
       cache: "本地缓存",
     },
     noSourceVideo: "没有可用的视频：请先缓存视频，或重新关联原文件。",
+    noSourceVideoServer: "没有可用的视频：请先缓存视频。",
     mode: "字幕内容",
     modeValue: {
       original: "仅原文",
@@ -265,6 +273,8 @@ export const contentView = {
     useMkv: "改用 MKV",
     start: "开始导出",
     saving: "导出完成，正在打开保存对话框…",
+    finishing: "导出完成，正在准备下载…",
+    readyServer: "导出完成。文件保留在「功能设置 › 存储」中，不再需要时可在那里删除。",
     saved: "已保存到 {{path}}",
     kept: "未保存。导出结果保留在「功能设置 › 存储」中，可稍后另存或删除。",
     outputMissing: "找不到这次导出的结果，请到「功能设置 › 存储」查看。",

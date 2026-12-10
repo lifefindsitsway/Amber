@@ -3,10 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { PlatformDownloadRequest, PlatformDownloadResult } from "../../../../../src/server/adapters/platform/download.ts";
-import { XiaohongshuAdapter } from "../../../../../src/server/adapters/platform/xiaohongshu/index.ts";
+import { onlineStreamOf, XiaohongshuAdapter } from "../../../../../src/server/adapters/platform/xiaohongshu/index.ts";
 import { amberError, isAmberError } from "../../../../../src/server/domain/errors.ts";
 import { expiringOnRefusal } from "../../../../../src/server/pipeline/stages/platform-access.ts";
-import { OutboundHttpError } from "../../../../../src/server/ports/outbound-http.ts";
+import { OutboundHttpError, type OutboundRequest } from "../../../../../src/server/ports/outbound-http.ts";
 import type { PlatformContentRef, PlatformCredential } from "../../../../../src/server/ports/platform-source.ts";
 import { PLATFORM_PAGE_MAX_BYTES } from "../../../../../src/shared/defaults.ts";
 import { scriptedYtDlp } from "../../../../fixtures/platform/scripted-io.ts";
@@ -554,5 +554,52 @@ describe("XiaohongshuAdapter outbound hygiene", () => {
     for (const host of http.hosts()) {
       expect(PAGE_HOSTS.includes(host) || host.endsWith(".xhscdn.com"), host).toBe(true);
     }
+  });
+});
+
+describe("XiaohongshuAdapter online stream", () => {
+  const stream = (width: number, height: number, sizeBytes = 1000) => ({ urls: [`https://sns-video-v3.xhscdn.com/${width}x${height}.mp4`], width, height, sizeBytes });
+
+  it("picks the highest tier within the online cap, a portrait 1080x1920 as 1080, never falling back", () => {
+    expect(onlineStreamOf([stream(720, 960), stream(1080, 1920), stream(1440, 2560)])).toMatchObject({ width: 1080, height: 1920 });
+    expect(onlineStreamOf([stream(1080, 1440, 10), stream(1080, 1920, 5)])).toMatchObject({ height: 1920 });
+    expect(onlineStreamOf([stream(1440, 2560), stream(2160, 3840)])).toBeUndefined();
+    expect(onlineStreamOf([])).toBeUndefined();
+  });
+
+  /** The scripted pages, and the transcoded stream's hosts answering `media`. */
+  function online(script: Script, media: (request: OutboundRequest) => FakeAnswer) {
+    const http = scripted(script);
+    const pages = http.handler;
+    http.handler = (request) => {
+      const host = new URL(request.url).hostname;
+      return host.endsWith(".xhscdn.com") && host !== ORIGINAL_HOST ? media(request) : pages(request);
+    };
+    return http;
+  }
+  const probeAnswer = (total: number): FakeAnswer => ({ status: 206, headers: { "content-type": "video/mp4", "content-range": `bytes 0-0/${total}`, "content-length": "1" }, body: "x" });
+
+  it("pins the page's H.264 stream (main address first, a backup when it fails) without the login, never the upload", async () => {
+    const http = online({ ...BOTH_LOGIN, desktopWithLogin: DESKTOP_OK, original }, (request) =>
+      new URL(request.url).hostname === "sns-video-v3.xhscdn.com" ? { status: 403 } : probeAnswer(9919338),
+    );
+    const media = await adapter(http).resolveRelayedStream(ref(), LOGIN, signal());
+    expect(media).toMatchObject({ height: 960, totalBytes: 9919338, mimeType: "video/mp4" });
+    const probes = http.requests.filter((request) => new URL(request.url).hostname.endsWith(".xhscdn.com"));
+    expect(probes.map((request) => new URL(request.url).hostname)).toEqual(["sns-video-v3.xhscdn.com", "sns-bak-v1.xhscdn.com"]);
+    for (const probe of probes) {
+      expect(probe.headers).toMatchObject({ Range: "bytes=0-0", "Accept-Encoding": "identity" });
+      expect(Object.keys(probe.headers ?? {}).map((name) => name.toLowerCase())).not.toContain("cookie");
+    }
+    // The page was read with the login; the media went without it.
+    expect(pageRequests(http).some((page) => page.login)).toBe(true);
+  });
+
+  it("refuses a file of another length than the page declares, and an expired link without asking", async () => {
+    const http = online({ mobile: MOBILE_OK }, () => probeAnswer(123));
+    expect(await codeOf(adapter(http).resolveRelayedStream(ref(), undefined, signal()))).toBe("source_unreachable");
+    const silent = online({ mobile: MOBILE_OK }, () => probeAnswer(7790374));
+    expect(await codeOf(adapter(silent).resolveRelayedStream({ platformContentId: VIDEO_NOTE_ID }, undefined, signal()))).toBe("invalid_request.link_expired");
+    expect(silent.requests).toHaveLength(0);
   });
 });

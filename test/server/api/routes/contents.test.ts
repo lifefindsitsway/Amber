@@ -16,6 +16,7 @@ import {
   SUBTITLE_IMPORT_MAX_BYTES,
 } from "../../../../src/shared/defaults.ts";
 import { TEXT_BODY_LIMIT_BYTES } from "../../../../src/server/api/routes/contents.ts";
+import { UPLOAD_DISK_CHECK_BYTES } from "../../../../src/server/application/content-pack-jobs.ts";
 import { isUlid } from "../../../../src/shared/ids.ts";
 import { BYTES_PER_GB, BYTES_PER_MB } from "../../../../src/shared/units.ts";
 import { mediaFixtures } from "../../../fixtures/media/index.ts";
@@ -552,20 +553,38 @@ describe("POST /api/contents/upload [server] and /api/contents/local-file [clien
     expect(await s.files.list("assets")).toEqual([]);
   });
 
-  it("answers 507 storage_quota_exceeded once an upload crosses the user's storage limit, leaving no files", async () => {
+  /** The volume fills up once the upload has started: every reading after the first is below the watermark, until `restore`. */
+  function lowOnceStarted(s: MediaStack): { restore(): void } {
+    const disk = s.h.disk;
+    const original = disk.diskUsage;
+    let readings = 0;
+    disk.diskUsage = async () => {
+      readings += 1;
+      if (readings > 1) disk.low();
+      return original.call(disk);
+    };
+    return {
+      restore() {
+        disk.diskUsage = original;
+        disk.plenty();
+      },
+    };
+  }
+
+  it("answers 507 disk_low once the volume fills up during an upload, leaving no files", async () => {
     const s = mediaStack();
-    s.h.db.prepare("UPDATE user SET storage_limit_gb = ? WHERE id = ?").run(1024 / BYTES_PER_GB, LOCAL.userId);
+    lowOnceStarted(s);
     const { app } = await s.app("server");
-    const body = multipartBody([{ name: "file", filename: "a.mp4", data: fixture() }]);
+    const body = multipartBody([{ name: "file", filename: "a.mp4", data: paddedMp4(fixture(), UPLOAD_DISK_CHECK_BYTES + BYTES_PER_MB) }]);
     const response = await app.inject({ method: "POST", url: "/api/contents/upload", headers: { ...auth, "content-type": body.contentType }, payload: body.stream() });
     expect(response.statusCode).toBe(507);
-    expect(response.json().error.code).toBe("storage_quota_exceeded");
+    expect(response.json().error.code).toBe("disk_low");
     expect(await s.files.list("assets")).toEqual([]);
   });
 
   it("closes the connection after refusing an upload mid-body, so a client still sending is not left waiting", async () => {
     const s = mediaStack();
-    s.h.db.prepare("UPDATE user SET storage_limit_gb = ? WHERE id = ?").run((2 * BYTES_PER_MB) / BYTES_PER_GB, LOCAL.userId);
+    const filling = lowOnceStarted(s);
     const { app } = await s.app("server");
     await app.listen({ host: "127.0.0.1", port: 0 });
     const port = (app.server.address() as AddressInfo).port;
@@ -584,10 +603,10 @@ describe("POST /api/contents/upload [server] and /api/contents/local-file [clien
         body.stream().on("error", reject).pipe(outgoing);
       });
 
-    const refused = await send([{ name: "file", filename: "big.mp4", data: paddedMp4(fixture(), 64 * BYTES_PER_MB) }]);
+    const refused = await send([{ name: "file", filename: "big.mp4", data: paddedMp4(fixture(), 2 * UPLOAD_DISK_CHECK_BYTES) }]);
     expect(refused.status).toBe(507);
     expect(refused.headers.connection).toBe("close");
-    s.h.db.prepare("UPDATE user SET storage_limit_gb = NULL WHERE id = ?").run(LOCAL.userId);
+    filling.restore();
     const accepted = await send([{ name: "file", filename: "a.mp4", data: fixture() }]);
     expect(accepted.status).toBe(202);
     expect(accepted.headers.connection).not.toBe("close");

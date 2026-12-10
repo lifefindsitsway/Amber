@@ -303,16 +303,13 @@ describe("ContentPackImportService", () => {
     expect(await codeOf(() => service.retryCollections(alice, jobId))).toBe("conflict.pack_job_state");
   });
 
-  it("checks space before starting: disk watermark and storage limit (server mode)", async () => {
+  it("checks space before starting: disk watermark (server mode)", async () => {
     const { env, pack } = await setup({ targetKind: "managed_upload" });
-    const service = env.imports("server", {
-      quota: { begin: async () => undefined, usage: async () => ({ usedBytes: 1024 ** 3, storageLimitGB: 1 }) } as never,
-    });
+    const service = env.imports("server");
     const { jobId } = await service.startFromUpload(serverAlice, undefined, (async function* () {
       yield readFileSync(pack);
     })(), new AbortController().signal);
     await until(() => service.get(serverAlice, jobId).status !== "previewing");
-    expect(await codeOf(() => service.commit(serverAlice, jobId, decisions(["origin-1"])))).toBe("storage_quota_exceeded");
     env.disk.usedBytes = 2000 * 1024 ** 3;
     expect(await codeOf(() => service.commit(serverAlice, jobId, decisions(["origin-1"])))).toBe("disk_low");
     expect(service.get(serverAlice, jobId).status).toBe("awaiting_decisions");
@@ -390,6 +387,36 @@ describe("ContentPackImportService under concurrency and partial failures", () =
     return { promise, resolve };
   }
 
+  /**
+   * The environment's disk, whose readings can be held open: while held, each reading waits
+   * (and is counted) until `release`, which returns how many readings waited.
+   */
+  function heldDisk(env: Env) {
+    let gate: { promise: Promise<void>; resolve: (value: void) => void } | undefined;
+    const disk = {
+      asked: 0,
+      hold(): void {
+        gate = deferred<void>();
+      },
+      release(): number {
+        const held = gate;
+        gate = undefined;
+        held?.resolve();
+        return disk.asked;
+      },
+      async diskUsage() {
+        const held = gate;
+        if (held !== undefined) {
+          disk.asked += 1;
+          await held.promise;
+        }
+        return { ...env.disk };
+      },
+    };
+    return disk;
+  }
+
+
   it("refuses to start or commit before the start-up recovery finished (conflict.starting_up)", async () => {
     const { env, pack } = await setup();
     let ready = false;
@@ -407,40 +434,38 @@ describe("ContentPackImportService under concurrency and partial failures", () =
 
   it("a second commit while the first waits on its checks is refused; one import runs (double click)", async () => {
     const { env, pack } = await setup({ targetKind: "managed_upload" });
-    const usage = deferred<{ usedBytes: number }>();
-    let asked = 0;
-    const service = env.imports("server", {
-      quota: { begin: async () => undefined, usage: () => ((asked += 1), usage.promise) } as never,
-    });
+    const disk = heldDisk(env);
+    const service = env.imports("server", { disk });
     const { jobId } = await service.startFromUpload(serverAlice, undefined, (async function* () {
       yield readFileSync(pack);
     })(), new AbortController().signal);
     await until(() => service.get(serverAlice, jobId).status !== "previewing");
+    disk.hold();
     const first = service.commit(serverAlice, jobId, decisions(["origin-1"]));
-    await until(() => asked === 1);
+    await until(() => disk.asked === 1);
     expect(await codeOf(() => service.commit(serverAlice, jobId, decisions(["origin-1"])))).toBe("conflict.pack_job_state");
     // The preview's deadline passes while the accepted commit waits: it is not undone.
     env.clock.now += CONTENT_PACK_PREVIEW_TTL_MS;
     expect(service.get(serverAlice, jobId).status).toBe("awaiting_decisions");
-    usage.resolve({ usedBytes: 0 });
+    expect(disk.release()).toBe(1);
     expect((await first).status).toBe("importing");
     expect((await settled(service, jobId, serverAlice)).status).toBe("finished");
     expect(env.engine.commits.map((commit) => commit.key)).toEqual(["origin-1"]);
-    expect(asked).toBe(1);
   });
 
   it("a cancel while a commit waits on its checks wins: the commit is refused and gives its lease back", async () => {
     const { env, pack } = await setup({ targetKind: "managed_upload" });
-    const usage = deferred<{ usedBytes: number }>();
-    const service = env.imports("server", { quota: { begin: async () => undefined, usage: () => usage.promise } as never });
+    const disk = heldDisk(env);
+    const service = env.imports("server", { disk });
     const { jobId } = await service.startFromUpload(serverAlice, undefined, (async function* () {
       yield readFileSync(pack);
     })(), new AbortController().signal);
     await until(() => service.get(serverAlice, jobId).status !== "previewing");
+    disk.hold();
     const first = codeOf(() => service.commit(serverAlice, jobId, decisions(["origin-1"])));
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect((await service.cancel(serverAlice, jobId)).status).toBe("cancelled");
-    usage.resolve({ usedBytes: 0 });
+    disk.release();
     expect(await first).toBe("conflict.pack_job_state");
     expect(env.gate.sharedHeld()).toBe(0);
     expect(env.engine.commits).toEqual([]);

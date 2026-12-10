@@ -1,4 +1,4 @@
-import { readdir, readFile, realpath, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, realpath, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, posix, win32 } from "node:path";
 import { monotonicFactory } from "ulid";
 import {
@@ -37,7 +37,13 @@ export interface CacheRootServiceOptions {
   settings: Pick<InstanceSettingsService, "updateCacheRoot" | "effective">;
   media: MediaFiles;
   gate: Pick<CacheGate, "tryExclusive" | "exclusiveReason">;
-  grants: FileGrantVerifier;
+  /** Local mode: verifies the shell-signed directory of a move. */
+  grants?: FileGrantVerifier;
+  /**
+   * Server mode: the user names a folder on the server itself, as there is no shell to pick
+   * one. Only the admin can call the move, and the folder must already exist.
+   */
+  serverFolders?: boolean;
   /** The data directory: holds the default cache directory and the registry of custom ones. */
   dataDir: string;
   /** Builds a flat cache store over a cache directory, to probe its volume or copy into it. */
@@ -168,6 +174,9 @@ export class CacheRootService {
    */
   async change(principal: RequestPrincipal, body: CacheLocationPut): Promise<CacheLocationDto> {
     requireAdmin(principal);
+    if (this.options.grants === undefined && this.options.serverFolders !== true) {
+      throw new TypeError("the cache location moves only through the desktop shell or in server mode");
+    }
     if (this.changing) {
       throw cacheMigrating();
     }
@@ -410,7 +419,13 @@ export class CacheRootService {
     if ("useDefault" in body) {
       return roots.defaultDir;
     }
-    if (!this.options.grants.verify(body.grant, { path: body.path, purpose: "cache_dir" })) {
+    if ("folder" in body) {
+      return await this.serverFolderTarget(body.folder, roots);
+    }
+    if (this.options.grants === undefined) {
+      throw invalidCacheDir("invalid_path", "a shell-signed directory is accepted only by the desktop client");
+    }
+    if (this.options.grants?.verify(body.grant, { path: body.path, purpose: "cache_dir" }) !== true) {
       throw amberError("unauthenticated", "file grant is missing, forged or expired", { code: "unauthenticated.file_grant" });
     }
     const paths = this.isWindows ? win32 : posix;
@@ -426,6 +441,56 @@ export class CacheRootService {
     }
     try {
       return await realpath(body.path);
+    } catch {
+      throw invalidCacheDir("not_found", "path does not name an existing directory");
+    }
+  }
+
+  /**
+   * Server mode's counterpart of the shell's folder dialog: the folder must already exist; the
+   * cache goes into it when it already is an Amber cache directory (its marker is there),
+   * otherwise into its `media` child, created here (owner-only) after the data directory check
+   * so a refused folder gets no directory. The rest of the move checks the result like a
+   * shell-signed one.
+   */
+  private async serverFolderTarget(folder: string, roots: Roots): Promise<string> {
+    if (this.options.serverFolders !== true) {
+      throw invalidCacheDir("invalid_path", "a server folder is accepted only in server mode");
+    }
+    const paths = this.isWindows ? win32 : posix;
+    if (!paths.isAbsolute(folder)) {
+      throw invalidCacheDir("invalid_path", "path is not absolute");
+    }
+    let picked: string;
+    try {
+      picked = await realpath(folder);
+      if (!(await stat(picked)).isDirectory()) {
+        throw invalidCacheDir("not_directory", "path is not a directory");
+      }
+    } catch (error) {
+      if (error instanceof AmberError) throw error;
+      const code = errorCode(error);
+      throw code === "ENOENT" || code === "ENOTDIR"
+        ? invalidCacheDir("not_found", "path does not name an existing directory")
+        : invalidCacheDir("not_accessible", "the folder cannot be read");
+    }
+    const target = (await this.hasValidMarker(picked)) ? picked : join(picked, CACHE_DIR_NAME);
+    if (this.samePath(target, roots.defaultDir)) {
+      return roots.defaultDir;
+    }
+    if (this.samePath(target, roots.dataRoot) || this.isInside(target, roots.dataRoot) || this.isInside(roots.dataRoot, target)) {
+      throw invalidCacheDir("overlaps_data_dir", "the cache directory must not be inside the data directory");
+    }
+    try {
+      await mkdir(target, { mode: 0o700 });
+    } catch (error) {
+      const code = errorCode(error);
+      if (code !== "EEXIST") {
+        throw invalidCacheDir("not_accessible", "the cache directory cannot be created");
+      }
+    }
+    try {
+      return await realpath(target);
     } catch {
       throw invalidCacheDir("not_found", "path does not name an existing directory");
     }

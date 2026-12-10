@@ -8,7 +8,7 @@ import { formatDateTime } from "../../format.ts";
 import { Button } from "../../ui/button.tsx";
 import { Callout, NOTE_TEXT_CLASS } from "../../ui/notice.tsx";
 import { ConfirmDialog } from "../../components/confirm-dialog.tsx";
-import { SettingsBlock } from "../settings/settings-ui.tsx";
+import { SettingsBlock } from "./settings-ui.tsx";
 
 /**
  * Drops the bilibili login the shell gave the player iframe, which the reset also revokes.
@@ -23,11 +23,11 @@ async function clearPlayerSession(): Promise<void> {
 }
 
 /**
- * "Reset all credentials", for a master key that is lost or no longer
- * decrypts what is stored: `/admin/credentials` in server mode, the desktop-only
- * `/settings/credentials` section of the settings in the desktop client. Destructive, so it asks first. On the desktop the shell then replaces the
- * master key and restarts the backend; that second step may fail on its own and be retried,
- * since the state after the reset is consistent with either key.
+ * "Reset all credentials", for a master key that is lost or no longer decrypts what is
+ * stored: `/settings/credentials` in server mode and in the desktop client. Destructive, so it
+ * asks first. On the desktop the shell then replaces the master key and restarts the backend;
+ * that second step may fail on its own and be retried, since the state after the reset is
+ * consistent with either key. Server mode handles its own key within the reset request.
  */
 export function CredentialsSection(props: { title?: string }) {
   const { t, i18n } = useTranslation();

@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { monotonicFactory } from "ulid";
-import { filterUiPreferences, BACKUP_DATABASE_ENTRY, RESTORED_ORIGINALS_DIR_PREFIX, type BackupHeader } from "../shared/backup.ts";
+import { filterUiPreferences, BACKUP_DATABASE_ENTRY, BACKUP_MODES, RESTORED_ORIGINALS_DIR_PREFIX, type BackupHeader, type BackupMode } from "../shared/backup.ts";
 import { CACHE_DIR_NAME } from "../shared/app-identity.ts";
 import {
   RESTORE_PROGRESS_PREFIX,
@@ -25,20 +25,26 @@ import {
 } from "./adapters/backup/journal.ts";
 import { assignOriginalNames, copyFileExclusive, hasIdentity, volumesWithoutSpace } from "./adapters/backup/restore-files.ts";
 import { dataDirLayout } from "./adapters/file-store/data-dir.ts";
-import { LiveDatabase, StagedDatabase } from "./adapters/sqlite/restore-store.ts";
+import { isDataDirLocked } from "./adapters/sqlite/data-dir-lock.ts";
+import { LiveDatabase, StagedDatabase, type OriginalKind } from "./adapters/sqlite/restore-store.ts";
 import { amberError, appError, isAmberError } from "./domain/errors.ts";
+import { assetRef } from "./pipeline/stages/source-media.ts";
 
 /**
  * The offline restore command: `node server.js restore inspect | apply | recover`.
- * The desktop shell runs it with the sidecar stopped; it never composes the backend.
+ * The desktop shell runs it with the sidecar stopped; on a server the operator runs it with
+ * the service stopped. It never composes the backend.
  *
- * - `inspect --archive <path> --report <path>`: reads the header only.
- * - `apply --archive <path> --data-dir <dir> [--originals-dir <dir>] --report <path>`: verifies and
- *   restores into a fresh data directory; progress lines go to stdout.
- * - `recover --data-dir <dir> --report <path>`: settles an interrupted restore.
+ * - `inspect --archive <path> [--report <path>]`: reads the header only.
+ * - `apply --archive <path> --data-dir <dir> [--mode local|server] [--originals-dir <dir>] [--report <path>]`:
+ *   verifies and restores into a fresh data directory; progress lines go to stdout. `--mode`
+ *   names the run mode the data directory is for (`local`, the desktop client, by default) and
+ *   must be the one the backup came from; a desktop backup needs `--originals-dir` when it
+ *   carries originals, a server backup puts its uploads back into the data directory.
+ * - `recover --data-dir <dir> [--report <path>]`: settles an interrupted restore.
  *
- * Each subcommand writes its JSON report (`restore*ReportSchema`, shared/dto/backup.ts) and exits
- * 0 when the report is `ok`, 1 otherwise.
+ * Each subcommand writes its JSON report (`restore*ReportSchema`, shared/dto/backup.ts) to the
+ * `--report` file, or to stdout without one, and exits 0 when the report is `ok`, 1 otherwise.
  */
 export async function runRestoreCommand(argv: readonly string[]): Promise<number> {
   const [subcommand, ...rest] = argv;
@@ -50,11 +56,25 @@ export async function runRestoreCommand(argv: readonly string[]): Promise<number
     return 2;
   }
   const report = args.get("report");
-  if (report === undefined) {
-    process.stderr.write("--report is required\n");
+  const emit = (result: RestoreInspectReport | RestoreApplyReport | RestoreRecoverReport): void => {
+    const line = `${JSON.stringify(result)}\n`;
+    if (report === undefined) process.stdout.write(line);
+    else writeFileSync(report, line);
+  };
+  const mode = args.get("mode") ?? "local";
+  if (!isBackupMode(mode)) {
+    process.stderr.write(`--mode must be one of ${BACKUP_MODES.join(", ")}\n`);
     return 2;
   }
   let result: RestoreInspectReport | RestoreApplyReport | RestoreRecoverReport;
+  // A server running on the target holds its data directory (the desktop client never takes
+  // that lock; its shell stops the sidecar before restoring). Probed once, not held.
+  const target = subcommand === "apply" || subcommand === "recover" ? args.get("data-dir") : undefined;
+  if (target !== undefined && target !== "" && isDataDirLocked(target)) {
+    process.stderr.write(`an Amber server is running on ${target}; stop it first\n`);
+    emit({ ok: false, error: appError("conflict") });
+    return 1;
+  }
   switch (subcommand) {
     case "inspect":
       result = inspectRestore(required(args, "archive"));
@@ -64,6 +84,7 @@ export async function runRestoreCommand(argv: readonly string[]): Promise<number
       result = applyRestore({
         archive: required(args, "archive"),
         dataDir: required(args, "data-dir"),
+        mode,
         ...(originalsDir === undefined ? {} : { originalsDir }),
         onProgress: (progress) => process.stdout.write(`${RESTORE_PROGRESS_PREFIX}${JSON.stringify(progress)}\n`),
       });
@@ -76,8 +97,12 @@ export async function runRestoreCommand(argv: readonly string[]): Promise<number
       process.stderr.write(`unknown restore subcommand: ${String(subcommand)}\n`);
       return 2;
   }
-  writeFileSync(report, `${JSON.stringify(result)}\n`);
+  emit(result);
   return result.ok ? 0 : 1;
+}
+
+function isBackupMode(value: string): value is BackupMode {
+  return (BACKUP_MODES as readonly string[]).includes(value);
 }
 
 /**
@@ -154,6 +179,9 @@ export class RestoreHalted extends Error {}
 export interface ApplyOptions {
   archive: string;
   dataDir: string;
+  /** The run mode `dataDir` is for; the backup must come from the same one. Local by default. */
+  mode?: BackupMode;
+  /** Desktop client only: where a new subdirectory receives the originals. */
   originalsDir?: string;
   onProgress?: (progress: { phase: RestorePhase; done: number; total: number }) => void;
   checkpoint?: (point: RestoreCheckpoint) => void;
@@ -162,6 +190,8 @@ export interface ApplyOptions {
 
 const newId = monotonicFactory();
 const STAGING_NAME = /^[0-9A-Za-z_-]{1,64}$/u;
+/** Ids that may name a directory under `assets/`. */
+const SAFE_ID = /^[0-9A-Za-z_-]{1,64}$/u;
 
 function restoreRoot(dataDir: string): string {
   return join(dataDir, "tmp", "restore");
@@ -224,7 +254,9 @@ function isLink(path: string): boolean {
 }
 
 /**
- * Restores `archive` into the fresh data directory `dataDir`. The commit protocol, in order:
+ * Restores `archive` into the fresh data directory `dataDir` of the run mode `options.mode`.
+ * A desktop backup's originals go to a new subdirectory of `originalsDir`; a server backup's
+ * uploads go back to their place inside `dataDir`. The commit protocol, in order:
  *   1. `tmp/restore/journal.json` is created exclusively; it doubles as the lock, so an
  *      existing journal means another restore, which `recover` settles first.
  *   2. The old database, when there is one, is opened with `BEGIN IMMEDIATE` to prove nobody
@@ -258,6 +290,7 @@ export function applyRestore(options: ApplyOptions): RestoreApplyReport {
   const progress = (phase: RestorePhase, done: number, total: number): void => options.onProgress?.({ phase, done, total });
   const checkpoint = (point: RestoreCheckpoint): void => options.checkpoint?.(point);
 
+  const mode = options.mode ?? "local";
   let header: BackupHeader;
   try {
     progress("verify", 0, 1);
@@ -265,9 +298,18 @@ export function applyRestore(options: ApplyOptions): RestoreApplyReport {
   } catch (error) {
     return { ok: false, error: asAppError(error) };
   }
-  if (header.originals.length > 0 && options.originalsDir === undefined) {
+  // The originals of the two modes are different kinds of files in different places, and a
+  // server keeps one account where the desktop client keeps its own: a library moves between
+  // them as content packs, never as a whole.
+  if (header.mode !== mode) {
+    return { ok: false, error: appError("invalid_request", { code: "invalid_request.backup_mode", details: { backupMode: header.mode } }) };
+  }
+  // A server's uploads go back into its data directory; only the desktop client places them elsewhere.
+  const needsOriginalsDir = mode === "local" && header.originals.length > 0;
+  if (needsOriginalsDir ? options.originalsDir === undefined : mode === "server" && options.originalsDir !== undefined) {
     return { ok: false, error: appError("invalid_request", { params: { detail: "originals directory" } }) };
   }
+  const originalKind: OriginalKind = mode === "local" ? "external_local" : "managed_upload";
 
   mkdirSync(root, { recursive: true });
   const id = newId();
@@ -302,15 +344,17 @@ export function applyRestore(options: ApplyOptions): RestoreApplyReport {
     if (nonEmpty.length > 0) {
       throw amberError("conflict", "the target is not a fresh install", { code: "conflict.library_not_empty", details: { nonEmpty } });
     }
-    const originalsDir = header.originals.length === 0 ? null : checkOriginalsDir(options.originalsDir as string, dataDir);
+    const originalsDir = needsOriginalsDir ? checkOriginalsDir(options.originalsDir as string, dataDir) : null;
     if (originalsDir !== null) {
       update({ originalsDir });
     }
     const unpacked = header.sizes.database + header.sizes.originals + header.sizes.cache;
     const databaseBytes = existsSync(layout.database) ? statSync(layout.database).size : 0;
+    // Originals are copied out of staging, so they need room a second time where they land.
+    const originalsLand = originalsDir === null ? root : dirname(originalsDir);
     const short = volumesWithoutSpace([
       { dir: root, bytes: unpacked + databaseBytes },
-      ...(originalsDir === null ? [] : [{ dir: dirname(originalsDir), bytes: header.sizes.originals }]),
+      ...(header.originals.length === 0 ? [] : [{ dir: originalsLand, bytes: header.sizes.originals }]),
     ]);
     if (short.length > 0) {
       throw amberError("disk_low", "not enough free space to restore");
@@ -330,11 +374,24 @@ export function applyRestore(options: ApplyOptions): RestoreApplyReport {
     staged = StagedDatabase.open(join(stagingDir, BACKUP_DATABASE_ENTRY));
     staged.upgradeSchema(header);
     staged.verify();
-    staged.checkMedia(header);
-    const names = assignOriginalNames(header.originals);
-    const targets = new Map(header.originals.map((original) => [original.assetId, join(originalsDir as string, names.get(original.assetId) as string)]));
-    staged.relocateOriginals(targets);
-    const counts = staged.counts();
+    staged.checkMedia(header, originalKind);
+    let targets: Map<string, string>;
+    if (originalsDir === null) {
+      // An upload's place follows from its owner and Content alone, never from the archive.
+      const owners = staged.ownersOf(header.originals.map((original) => original.assetId));
+      // The ids become path components: a forged database must not lead a file out of `assets/`.
+      if ([...owners.values()].some((owner) => !SAFE_ID.test(owner.userId) || !SAFE_ID.test(owner.contentId))) {
+        throw amberError("backup_invalid", "an upload's owner or Content id is not a safe path component");
+      }
+      const refs = new Map([...owners].map(([assetId, owner]) => [assetId, assetRef({ ...owner, id: assetId })]));
+      staged.relocateOriginals(refs, originalKind);
+      targets = new Map([...refs].map(([assetId, ref]) => [assetId, join(dataDir, ...ref.split("/"))]));
+    } else {
+      const names = assignOriginalNames(header.originals);
+      targets = new Map(header.originals.map((original) => [original.assetId, join(originalsDir, names.get(original.assetId) as string)]));
+      staged.relocateOriginals(targets, originalKind);
+    }
+    const counts = staged.counts(originalKind);
     staged.close();
     staged = undefined;
 
@@ -342,7 +399,11 @@ export function applyRestore(options: ApplyOptions): RestoreApplyReport {
     const moves: RestoreMove[] = [
       ...header.originals.map((original): RestoreMove => {
         const file = files.get(original.archivePath);
-        return { kind: "original", from: original.archivePath, to: targets.get(original.assetId) as string, sizeBytes: file?.sizeBytes ?? 0, sha256: file?.sha256 ?? "", state: "planned" };
+        const to = targets.get(original.assetId) as string;
+        if (originalsDir === null && (existsSync(to) || isLink(to))) {
+          throw amberError("conflict", "an upload of the backup already exists in the data directory");
+        }
+        return { kind: "original", from: original.archivePath, to, sizeBytes: file?.sizeBytes ?? 0, sha256: file?.sha256 ?? "", state: "planned" };
       }),
       ...header.cache.map((cache): RestoreMove => {
         const file = files.get(cache.archivePath);
@@ -362,6 +423,9 @@ export function applyRestore(options: ApplyOptions): RestoreApplyReport {
     progress("originals", 0, originalMoves.length);
     let done = 0;
     for (const move of originalMoves) {
+      if (originalsDir === null) {
+        mkdirSync(dirname(move.to), { recursive: true });
+      }
       copyFileExclusive(join(stagingDir, ...move.from.split("/")), move.to, { beforeRename: () => checkpoint("original_partial_written") });
       checkpoint("original_renamed");
       move.state = "done";

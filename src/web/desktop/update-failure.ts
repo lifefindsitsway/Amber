@@ -80,8 +80,14 @@ function classify(step: UpdateStep, error: unknown, patterns: readonly RegExp[],
   return { step, kind: patterns.some((pattern) => pattern.test(detail)) ? kind : "other", detail };
 }
 
-/** A failed check: the feed could not be reached, or something else. */
+/**
+ * A failed check: the feed could not be reached, or something else. In server mode the backend
+ * reads the feed and reports an unreachable one as `source_unreachable`.
+ */
 export function checkFailure(error: unknown): UpdateFailure {
+  if (error instanceof ApiError && error.error.class === "source_unreachable") {
+    return { step: "check", kind: "unreachable", detail: error.error.code };
+  }
   return classify("check", error, UNREACHABLE_PATTERNS, "unreachable");
 }
 

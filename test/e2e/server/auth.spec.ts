@@ -40,7 +40,11 @@ test("an unauthenticated deep link goes to /login, the forced password change fo
   await change.getByLabel("确认新密码").fill(E2E_ADMIN.password);
   await change.getByRole("button", { name: "保存新密码" }).click();
   await expect(page).toHaveURL(/\/collections$/u);
-  await expect(page.getByTestId("account-card")).toHaveText(E2E_ADMIN.username);
+  // The sidebar card is the settings entry, as in the desktop client; the account is named in its menu.
+  await expect(page.getByTestId("account-card")).toHaveText("设置");
+  await page.getByTestId("account-card").click();
+  await expect(page.getByTestId("account-name")).toHaveText(E2E_ADMIN.username);
+  await page.keyboard.press("Escape");
 
   // A later visit with a fresh browser context starts at the login page again.
   await page.context().clearCookies();
@@ -131,12 +135,13 @@ test("untrusted subtitle and summary text never executes and the CSP header is s
   expect(executed).toEqual([]);
 });
 
-test("instance settings: the administrator edits them under /admin, a regular user is refused", async ({ page, browser }) => {
+test("instance settings live under settings → storage; old /admin addresses redirect there and the account endpoints are gone", async ({ page }) => {
   await page.goto("/login");
   await logIn(page, E2E_ADMIN.password);
   await expect(page).toHaveURL(/\/library$/u);
 
   await page.goto("/admin/instance");
+  await expect(page).toHaveURL(/\/settings\/storage/u);
   const concurrency = page.locator("#concurrency");
   await concurrency.getByLabel("同时处理的任务数").fill("3");
   await concurrency.getByRole("button", { name: "保存" }).click();
@@ -144,36 +149,16 @@ test("instance settings: the administrator edits them under /admin, a regular us
   await page.reload();
   await expect(page.locator("#concurrency").getByLabel("同时处理的任务数")).toHaveValue("3");
 
-  // A regular account, created the way the users page does.
-  const member = { username: "e2e-member", initialPassword: "<member-initial-pw>", password: "<member-changed-pw>" };
-  const created = await page.evaluate(
-    async (body) =>
-      (await fetch("/api/admin/users", { method: "POST", headers: { "content-type": "application/json", "x-amber-request": "1" }, body: JSON.stringify(body) })).status,
-    { username: member.username, password: member.initialPassword, role: "user" },
-  );
-  expect(created).toBe(201);
+  await page.goto("/admin/network");
+  await expect(page).toHaveURL(/\/settings\/network$/u);
 
-  const context = await browser.newContext();
-  const other = await context.newPage();
-  await other.goto("/login");
-  const form = other.getByTestId("login-form");
-  await form.getByLabel("用户名").fill(member.username);
-  await form.getByLabel("密码", { exact: true }).fill(member.initialPassword);
-  await form.getByRole("button", { name: "登录" }).click();
-  const change = other.getByTestId("change-password-form");
-  await change.getByLabel("新密码", { exact: true }).fill(member.password);
-  await change.getByLabel("确认新密码").fill(member.password);
-  await change.getByRole("button", { name: "保存新密码" }).click();
-  await expect(other).toHaveURL(/\/library$/u);
-
-  await other.goto("/admin/instance");
-  await expect(other.getByText("只有服务器管理员可以进入系统管理")).toBeVisible();
-  const statuses = await other.evaluate(async () => [
-    (await fetch("/api/instance-settings")).status,
-    (await fetch("/api/instance-settings", { method: "PATCH", headers: { "content-type": "application/json", "x-amber-request": "1" }, body: '{"concurrencyPipeline":1}' })).status,
+  // One account per server: there is no way to create or list others.
+  const statuses = await page.evaluate(async () => [
+    (await fetch("/api/admin/users", { method: "POST", headers: { "content-type": "application/json", "x-amber-request": "1" }, body: "{}" })).status,
+    (await fetch("/api/admin/users")).status,
+    (await fetch("/api/storage")).status,
   ]);
-  expect(statuses).toEqual([403, 403]);
-  await context.close();
+  expect(statuses).toEqual([404, 404, 404]);
 });
 
 /** Two speakers named at the start of their cues, each cue with an English second line. */

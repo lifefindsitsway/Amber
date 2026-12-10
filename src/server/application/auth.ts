@@ -1,16 +1,13 @@
 import { randomBytes } from "node:crypto";
 import { monotonicFactory } from "ulid";
-import { SESSION_SLIDING_DAYS } from "../../shared/defaults.ts";
 import type { AuthMeDto, SetupStatusDto } from "../../shared/dto/system.ts";
 import { amberError } from "../domain/errors.ts";
-import { hashSessionId, newSessionId } from "../domain/session.ts";
+import { hashSessionId, isSessionLive, newSessionId, slidingExpiry } from "../domain/session.ts";
 import { isAcceptablePassword, normalizeUsername, type RequestPrincipal, type User } from "../domain/user.ts";
 import type { SetupTokenGate } from "../ports/auth-adapter.ts";
 import type { PasswordHasher } from "../ports/password-hasher.ts";
 import type { Repository, RepositoryScope } from "../ports/repository.ts";
 import type { SessionRevocations } from "./session-revocations.ts";
-
-const MS_PER_DAY = 86_400_000;
 
 /** A session just created; `sessionId` goes into the cookie and nowhere else. */
 export interface IssuedSession {
@@ -94,11 +91,16 @@ export class AuthService {
       if (user === undefined) {
         throw amberError("unauthenticated", "bad credentials", { code: "unauthenticated.bad_credentials" });
       }
+      // The password was checked against a hash read before the (slow) verification; if the
+      // credential changed or vanished meanwhile, that check proves nothing about it now.
+      const current = scope.users.getCredential(user.id);
+      if (current === undefined || current.passwordHash !== credential.passwordHash) {
+        throw amberError("unauthenticated", "bad credentials", { code: "unauthenticated.bad_credentials" });
+      }
       if (user.status !== "active") {
         throw amberError("forbidden", "account suspended", { code: "forbidden.account_suspended" });
       }
-      const current = scope.users.getCredential(user.id) ?? credential;
-      if (rehashed !== undefined && current.passwordHash === credential.passwordHash) {
+      if (rehashed !== undefined) {
         scope.users.putCredential({ ...current, passwordHash: rehashed });
       }
       return { me: this.meOf(user, current.username, current.mustChangePassword), session: this.issue(scope, user.id) };
@@ -114,7 +116,11 @@ export class AuthService {
     this.options.revocations.add([sessionIdHash]);
   }
 
-  /** Changes the caller's own password and revokes their other sessions. */
+  /**
+   * Changes the caller's own password and revokes their other sessions. The commit checks
+   * again that the session making the request is still live: one revoked meanwhile (a
+   * logout, or another password change) must not end up as the only session left.
+   */
   async changePassword(principal: RequestPrincipal, sessionIdHash: string | undefined, input: ChangePasswordInput): Promise<AuthMeDto> {
     const { repository, hasher } = this.options;
     const credential = repository.withTransaction((scope) => scope.users.getCredential(principal.userId));
@@ -134,6 +140,9 @@ export class AuthService {
       const current = scope.users.getCredential(principal.userId);
       if (current === undefined || current.passwordHash !== credential.passwordHash) {
         throw amberError("conflict", "password changed concurrently");
+      }
+      if (sessionIdHash !== undefined && !this.sessionStillLive(scope, sessionIdHash, principal.userId)) {
+        throw amberError("unauthenticated", "the session ended while the password was being changed");
       }
       scope.users.putCredential({ ...current, passwordHash, mustChangePassword: false });
       return scope.sessions.revokeAllOf(principal.userId, this.now(), sessionIdHash === undefined ? {} : { except: sessionIdHash });
@@ -165,7 +174,7 @@ export class AuthService {
     const passwordHash = await this.options.hasher.hash(input.password);
     const result = this.options.repository.withTransaction((scope) => {
       // Re-checked here: another request may have completed setup while this one hashed.
-      if (scope.users.anyCredential()) {
+      if (hasAccount(scope)) {
         throw amberError("conflict", "instance already initialized");
       }
       if (!this.options.setupToken?.matches(presentedToken)) {
@@ -186,8 +195,17 @@ export class AuthService {
     return result;
   }
 
+  /** Server mode has exactly one account: once it exists, setup is over for good. */
   private initialized(): boolean {
-    return this.options.repository.withTransaction((scope) => scope.users.anyCredential());
+    return this.options.repository.withTransaction(hasAccount);
+  }
+
+  private sessionStillLive(scope: RepositoryScope, sessionIdHash: string, userId: string): boolean {
+    if (this.options.revocations.has(sessionIdHash)) {
+      return false;
+    }
+    const session = scope.sessions.get(sessionIdHash);
+    return session !== undefined && session.userId === userId && isSessionLive(session, this.now());
   }
 
   private requireSetupToken(presented: string | undefined): void {
@@ -199,7 +217,7 @@ export class AuthService {
   private issue(scope: RepositoryScope, userId: string): IssuedSession {
     const now = this.now();
     const sessionId = newSessionId();
-    const expiresAt = now + SESSION_SLIDING_DAYS * MS_PER_DAY;
+    const expiresAt = slidingExpiry(now, now);
     scope.sessions.insert({ sessionIdHash: hashSessionId(sessionId), userId, createdAt: now, lastSeenAt: now, expiresAt });
     return { sessionId, expiresAt };
   }
@@ -217,9 +235,18 @@ export class AuthService {
 
   /** A hash of a random password, made once, so unknown usernames cost a full verification. */
   private dummy(): Promise<string> {
-    this.dummyHash ??= this.options.hasher.hash(randomBytes(16).toString("base64url"));
+    // A refused attempt (the hash queue was full) is not kept, or every later unknown
+    // username would fail fast with that refusal and stand apart from a wrong password.
+    this.dummyHash ??= this.options.hasher.hash(randomBytes(16).toString("base64url")).catch((error: unknown) => {
+      this.dummyHash = undefined;
+      throw error;
+    });
     return this.dummyHash;
   }
+}
+
+function hasAccount(scope: RepositoryScope): boolean {
+  return scope.users.list().length > 0;
 }
 
 function requireUsername(raw: string): string {
@@ -242,8 +269,8 @@ export const ADMIN_PASSWORD_ENV = "AMBER_ADMIN_PASSWORD";
 export type AdminBootstrapOutcome = "initialized" | "preset_admin_created" | "setup_required";
 
 /**
- * Start-up of server mode: an instance that already has a login
- * credential is left alone; otherwise `AMBER_ADMIN_USERNAME` / `AMBER_ADMIN_PASSWORD`, when
+ * Start-up of server mode, after `checkServerAccount`: an instance that already has its
+ * account is left alone; otherwise `AMBER_ADMIN_USERNAME` / `AMBER_ADMIN_PASSWORD`, when
  * both are set, create the first administrator with a forced password change, and without
  * them the caller opens the wizard with a setup token. The plaintext variables are removed
  * from `env` in every case. An unacceptable preset fails start-up without echoing values.
@@ -260,7 +287,7 @@ export async function ensureAdminBootstrap(options: {
   const password = env[ADMIN_PASSWORD_ENV];
   delete env[ADMIN_USERNAME_ENV];
   delete env[ADMIN_PASSWORD_ENV];
-  if (repository.withTransaction((scope) => scope.users.anyCredential())) {
+  if (repository.withTransaction(hasAccount)) {
     return "initialized";
   }
   if (rawUsername === undefined && password === undefined) {
@@ -284,4 +311,49 @@ export async function ensureAdminBootstrap(options: {
     scope.users.putCredential({ userId: id, username, passwordHash, mustChangePassword: true });
   });
   return "preset_admin_created";
+}
+
+/** Why a server-mode start was refused; the message names the repair and never a secret. */
+export class ServerAccountRefused extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ServerAccountRefused";
+  }
+}
+
+export type ServerAccountState = "none" | "ready";
+
+/**
+ * The start-up invariant of server mode: exactly one account, an active administrator with a
+ * login credential. Runs right after the database opens, before anything else writes to it:
+ * `none` leads to the first-run setup, `ready` to a normal start, and anything else refuses
+ * to start without changing a byte. More than one account is listed by id only (they predate
+ * the single-account server and must be removed with the version that created them); a lone
+ * account that cannot log in is repaired offline with `reset-password`.
+ */
+export function checkServerAccount(repository: Repository): ServerAccountState {
+  return repository.withTransaction((scope) => {
+    const users = scope.users.list();
+    if (users.length === 0) {
+      return "none";
+    }
+    if (users.length > 1) {
+      throw new ServerAccountRefused(
+        `server mode keeps exactly one account, but the database has ${users.length} (${users.map((user) => user.id).join(", ")}); ` +
+          "remove the extra accounts with the previous Amber version, then start again",
+      );
+    }
+    const user = users[0] as User;
+    const problems = [
+      ...(scope.users.getCredential(user.id) === undefined ? ["has no login credential"] : []),
+      ...(user.status === "active" ? [] : ["is suspended"]),
+      ...(user.role === "admin" ? [] : ["is not an administrator"]),
+    ];
+    if (problems.length > 0) {
+      throw new ServerAccountRefused(
+        `the account ${user.id} ${problems.join(", ")}; repair it with "reset-password --data-dir <data directory>" while the server is stopped`,
+      );
+    }
+    return "ready";
+  });
 }

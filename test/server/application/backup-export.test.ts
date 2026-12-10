@@ -6,13 +6,14 @@ import { afterEach, describe, expect, it } from "vitest";
 import { TarBackupArchiveWriter } from "../../../src/server/adapters/backup/archive-writer.ts";
 import { StagedDatabase } from "../../../src/server/adapters/sqlite/restore-store.ts";
 import { MediaAssetService } from "../../../src/server/application/media-assets.ts";
+import { lowWaterBytes } from "../../../src/server/pipeline/disk-watermark.ts";
 import { NoteService } from "../../../src/server/application/notes.ts";
 import { isAmberError } from "../../../src/server/domain/errors.ts";
 import type { BackupArchiveRequest, BackupArchiveWriter } from "../../../src/server/ports/backup.ts";
 import { backupHeaderSchema } from "../../../src/shared/backup.ts";
-import { BACKUP_HEADER_MAX_BYTES, FIGURE_IMAGE_MAX_BYTES, FIGURES_PER_CONTENT_MAX } from "../../../src/shared/defaults.ts";
+import { BACKUP_EXPORT_TTL_MS, BACKUP_HEADER_MAX_BYTES, FIGURE_IMAGE_MAX_BYTES, FIGURES_PER_CONTENT_MAX } from "../../../src/shared/defaults.ts";
 import type { BackupExportRequest } from "../../../src/shared/dto/backup.ts";
-import { createExportStack, readArchive, seedLibrary, settled, sha256Of } from "../../fixtures/backup/library.ts";
+import { createExportStack, readArchive, seedLibrary, seedUpload, settled, sha256Of, type ExportStack } from "../../fixtures/backup/library.ts";
 import { createHarness, createLocalContent, createTaskOfKind, gate, LOCAL, stageStatuses, taskOf, waitFor, type Harness } from "../../fixtures/pipeline/harness.ts";
 import { countRows, tableNames } from "../../tools/sqlite.ts";
 
@@ -448,3 +449,127 @@ describe("BackupExportService", () => {
   });
 });
 
+
+describe("BackupExportService on a server", () => {
+  async function serverSetup(options: { now?: () => number; freeBytes?: (path: string) => number } = {}) {
+    const h = createHarness();
+    open.push(h);
+    const library = await seedLibrary(h);
+    const upload = await seedUpload(h, library.contentId);
+    const stack = createExportStack(h, { server: true, ...options });
+    return { h, library, upload, stack };
+  }
+
+  /** Reads the waiting archive whole, as one complete download would, and reports it sent. */
+  async function downloadWhole(stack: ExportStack, jobId: string): Promise<Buffer> {
+    const file = await stack.service.download(jobId);
+    const chunks: Buffer[] = [];
+    for await (const chunk of file.read()) chunks.push(Buffer.from(chunk));
+    await file.close();
+    file.onWholeFileSent();
+    return Buffer.concat(chunks);
+  }
+
+  it("writes a server backup of the uploads into the data directory, offers it once and removes it after a whole download", async () => {
+    const { library, upload, stack } = await serverSetup();
+    const estimate = stack.service.estimate({ includeOriginals: true, includeCache: true });
+    expect(estimate.originals).toEqual({ count: 1, bytes: upload.bytes.length, unreadable: [] });
+    const { jobId } = await stack.service.startForDownload({ includeOriginals: true, includeCache: true });
+    const job = await settled(stack, jobId);
+    expect(job.status).toBe("succeeded");
+    expect(job.result).toMatchObject({ originals: 1, cache: 1, downloadPath: `/api/backup/exports/${jobId}/file` });
+    expect(job.result?.fileName).toMatch(/^Amber-\d{8}-\d{6}\.amberbackup$/u);
+    expect(job.result?.expiresAt).toBeGreaterThan(Date.now());
+    const archivePath = join(stack.exportDir, `${jobId}.amberbackup`);
+    expect(readdirSync(stack.exportDir)).toEqual([`${jobId}.amberbackup`]);
+
+    const bytes = await downloadWhole(stack, jobId);
+    expect(bytes.length).toBe(job.result?.sizeBytes);
+    const copy = join(stack.destinationDir, "copy.amberbackup");
+    writeFileSync(copy, bytes);
+    const entries = await readArchive(copy);
+    const header = backupHeaderSchema.parse(JSON.parse(entries[0]?.bytes.toString("utf8") ?? ""));
+    expect(header.mode).toBe("server");
+    expect(header.originals).toEqual([
+      { assetId: upload.assetId, archivePath: `originals/${upload.assetId}.webm`, originalName: "第二讲 上传.webm", sizeBytes: upload.bytes.length, fingerprint: `sha256:${sha256Of(upload.bytes)}` },
+    ]);
+    expect(entries.find((entry) => entry.path === `originals/${upload.assetId}.webm`)?.bytes.equals(upload.bytes)).toBe(true);
+    // The desktop client's original is not a server's: it is left behind as missing.
+    const snapshotFile = join(stack.destinationDir, "server.sqlite");
+    writeFileSync(snapshotFile, entries.find((entry) => entry.path === "database.sqlite")?.bytes ?? Buffer.alloc(0));
+    const snapshot = new Database(snapshotFile, { readonly: true });
+    try {
+      expect(snapshot.prepare("SELECT availability FROM media_asset WHERE id = ?").get(library.original.assetId)).toEqual({ availability: "missing" });
+      expect(snapshot.prepare("SELECT availability FROM media_asset WHERE id = ?").get(upload.assetId)).toEqual({ availability: "available" });
+    } finally {
+      snapshot.close();
+    }
+
+    await waitFor(() => !existsSync(archivePath));
+    const after = stack.service.get(jobId);
+    expect(after.result?.downloadPath).toBeUndefined();
+    expect(after.result?.expiresAt).toBeUndefined();
+    expect(await codeOf(() => stack.service.download(jobId))).toBe("not_found");
+  });
+
+  it("keeps the archive for a range and a broken download, and removes it once it expires", async () => {
+    let clock = Date.now();
+    const { stack } = await serverSetup({ now: () => clock });
+    const { jobId } = await stack.service.startForDownload({ includeOriginals: true, includeCache: false });
+    expect((await settled(stack, jobId)).status).toBe("succeeded");
+    const archivePath = join(stack.exportDir, `${jobId}.amberbackup`);
+    const partial = await stack.service.download(jobId);
+    for await (const _chunk of partial.read({ start: 0, end: 9 })) {
+      // A range alone never counts as the whole file.
+    }
+    await partial.close();
+    expect(existsSync(archivePath)).toBe(true);
+    clock += BACKUP_EXPORT_TTL_MS - 1;
+    expect(stack.service.get(jobId).result?.downloadPath).toBeDefined();
+    clock += 1;
+    expect(stack.service.get(jobId).result?.downloadPath).toBeUndefined();
+    await waitFor(() => !existsSync(archivePath));
+    expect(await codeOf(() => stack.service.download(jobId))).toBe("not_found");
+  });
+
+  it("removes the archive an earlier export left waiting when the next one starts", async () => {
+    const { stack } = await serverSetup();
+    const first = await stack.service.startForDownload({ includeOriginals: false, includeCache: false });
+    expect((await settled(stack, first.jobId)).status).toBe("succeeded");
+    const second = await stack.service.startForDownload({ includeOriginals: false, includeCache: false });
+    expect((await settled(stack, second.jobId)).status).toBe("succeeded");
+    await waitFor(() => !existsSync(join(stack.exportDir, `${first.jobId}.amberbackup`)));
+    expect(stack.service.get(first.jobId).result?.downloadPath).toBeUndefined();
+    expect(existsSync(join(stack.exportDir, `${second.jobId}.amberbackup`))).toBe(true);
+  });
+
+  it("clears its whole temporary area at start-up", async () => {
+    const { stack } = await serverSetup();
+    const { jobId } = await stack.service.startForDownload({ includeOriginals: false, includeCache: false });
+    expect((await settled(stack, jobId)).status).toBe("succeeded");
+    mkdirSync(join(stack.exportDir, "01STALE"), { recursive: true });
+    writeFileSync(join(stack.exportDir, "01STALE.amberbackup.partial"), "x");
+    stack.service.sweepLeftovers();
+    expect(existsSync(stack.exportDir)).toBe(false);
+  });
+
+  it("refuses below the data directory's low-water mark counting the archive, without free space, and with a destination grant", async () => {
+    const { h, stack } = await serverSetup();
+    h.disk.low();
+    expect(await codeOf(() => stack.service.startForDownload({ includeOriginals: true, includeCache: true }))).toBe("disk_low");
+    h.disk.plenty();
+    // Just above the mark now, but not once the archive is written: the archive counts.
+    const settings = h.settings.effective();
+    h.disk.usage = { ...h.disk.usage, freeBytes: lowWaterBytes(h.disk.usage, settings) + 1 };
+    expect(await codeOf(() => stack.service.startForDownload({ includeOriginals: true, includeCache: true }))).toBe("disk_low");
+    h.disk.plenty();
+    expect(existsSync(stack.exportDir) ? readdirSync(stack.exportDir) : []).toEqual([]);
+
+    const small = await serverSetup({ freeBytes: () => 1024 });
+    expect(await codeOf(() => small.stack.service.startForDownload({ includeOriginals: true, includeCache: true }))).toBe("disk_low");
+
+    const target = join(stack.destinationDir, "x.amberbackup");
+    expect(await codeOf(() => stack.service.startForDownload({ grant: stack.grant(target), includeOriginals: true, includeCache: true }))).toBe("invalid_request");
+    expect(await codeOf(() => stack.service.start({ includeOriginals: true, includeCache: true }))).toBe("invalid_request");
+  });
+});

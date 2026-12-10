@@ -25,7 +25,7 @@ export function releasePageUrl(version: string | undefined): string {
   return version === undefined || version === "" ? RELEASES_PAGE_URL : `${RELEASES_PAGE_URL}/tag/v${version}`;
 }
 
-function failureText(t: TFunction, error: UpdateFailure): { title: string; body: string } {
+function failureText(t: TFunction, error: UpdateFailure, server: boolean): { title: string; body: string } {
   switch (error.kind) {
     case "interrupted": {
       const progress = downloadProgressLabel(t, error.progress ?? { downloaded: 0 });
@@ -43,6 +43,7 @@ function failureText(t: TFunction, error: UpdateFailure): { title: string; body:
         body: error.status === undefined ? t("shell.desktop.updateFailure.server.bodyNoStatus") : t("shell.desktop.updateFailure.server.body", { status: error.status }),
       };
     case "unreachable":
+      return { title: t("shell.desktop.updateFailure.unreachable.title"), body: t(server ? "shell.desktop.updateFailure.unreachable.bodyServer" : "shell.desktop.updateFailure.unreachable.body") };
     case "integrity":
     case "disk":
       return { title: t(`shell.desktop.updateFailure.${error.kind}.title`), body: t(`shell.desktop.updateFailure.${error.kind}.body`) };
@@ -57,18 +58,20 @@ function failureText(t: TFunction, error: UpdateFailure): { title: string; body:
 /**
  * A failed check, download or install, the same in the update card and the about dialog: what
  * happened and what to do in plain words, the release page as the way around, and the raw
- * message folded away for whoever needs to report it.
+ * message folded away for whoever needs to report it. A server is upgraded by hand, so there the
+ * release page is offered for its upgrade notes rather than as a download.
  */
-export function UpdateFailureNotice(props: { error: UpdateFailure; version: string | undefined }) {
+export function UpdateFailureNotice(props: { error: UpdateFailure; version: string | undefined; server?: boolean }) {
   const { t } = useTranslation();
   const { error } = props;
-  const { title, body } = failureText(t, error);
+  const server = props.server === true;
+  const { title, body } = failureText(t, error, server);
   return (
     <Callout tone="error" density="compact" announce="alert" title={title} testId="update-failure" data-kind={error.kind}>
       <p>{body}</p>
       <p className="mt-1.5">
-        <a href={releasePageUrl(props.version)} target="_blank" rel="noopener noreferrer" className={TEXT_ACTION_CLASS} data-testid="update-browser-download">
-          {t("shell.desktop.updateFailure.browserDownload")}
+        <a href={releasePageUrl(props.version)} target="_blank" rel="noopener noreferrer" className={TEXT_ACTION_CLASS} data-testid={server ? "update-release-notes" : "update-browser-download"}>
+          {t(server ? "shell.desktop.updateReleaseNotes" : "shell.desktop.updateFailure.browserDownload")}
         </a>
       </p>
       <details className="mt-1.5 text-muted" data-testid="update-failure-details">

@@ -1,8 +1,17 @@
+import { existsSync } from "node:fs";
+import { Argon2PasswordHasher } from "./adapters/auth/server/password.ts";
 import { FILE_GRANT_KEY_ENV } from "./adapters/file-grant/hmac-file-grant.ts";
+import { dataDirLayout } from "./adapters/file-store/data-dir.ts";
+import { DataDirBusyError, DataDirLock } from "./adapters/sqlite/data-dir-lock.ts";
+import { openDatabase, readSchemaVersion } from "./adapters/sqlite/database.ts";
+import { latestSchemaVersion } from "./adapters/sqlite/migrations.ts";
+import { SqliteRepository } from "./adapters/sqlite/repository.ts";
 import { MASTER_KEY_ENV } from "./adapters/secret-store/master-key.ts";
 import { listenSystemProxyMessages, readProxyConfiguration, SystemProxyState } from "./adapters/system-proxy/index.ts";
 import { compose, listenAddress, readConfig, startupLog } from "./compose.ts";
+import { PasswordHashLimiter } from "./application/password-hash-limiter.ts";
 import { isAmberError } from "./domain/errors.ts";
+import { processTerminal, runResetPasswordCommand, type ResetPasswordDeps } from "./reset-password.ts";
 import { runRestoreCommand } from "./restore.ts";
 
 /**
@@ -21,6 +30,9 @@ import { runRestoreCommand } from "./restore.ts";
  * default), serves the SPA and stops on SIGINT / SIGTERM.
  *
  * `restore …`: the offline restore command, dispatched before anything else.
+ *
+ * `reset-password --data-dir <dir>`: the offline recovery of server mode's single account,
+ * interactive at the server's terminal; dispatched before anything else as well.
  */
 
 async function main(): Promise<void> {
@@ -83,12 +95,46 @@ async function main(): Promise<void> {
   await composition.startBackground();
 }
 
+/** The adapters `reset-password` runs on: the real terminal, hasher, data directory lock and database. */
+function resetPasswordDeps(): ResetPasswordDeps {
+  return {
+    terminal: processTerminal(),
+    hasher: new PasswordHashLimiter(new Argon2PasswordHasher()),
+    hasDatabase: (dataDir) => existsSync(dataDirLayout(dataDir).database),
+    lockDataDir: (dataDir) => {
+      try {
+        return DataDirLock.acquire(dataDir);
+      } catch (error) {
+        if (error instanceof DataDirBusyError) return "busy";
+        throw error;
+      }
+    },
+    store: (dataDir) => {
+      const layout = dataDirLayout(dataDir);
+      return {
+        schemaVersion: () => ({ found: readSchemaVersion(layout.database), latest: latestSchemaVersion() }),
+        open: () => {
+          const { db } = openDatabase(layout.database, { backupDir: layout.backups });
+          return { repository: new SqliteRepository(db), close: () => db.close() };
+        },
+      };
+    },
+  };
+}
+
+const command = process.argv[2];
+const offline: Promise<number> | undefined =
+  command === "restore"
+    ? runRestoreCommand(process.argv.slice(3))
+    : command === "reset-password"
+      ? runResetPasswordCommand(process.argv.slice(3), resetPasswordDeps())
+      : undefined;
 const entry: Promise<unknown> =
-  process.argv[2] === "restore"
-    ? runRestoreCommand(process.argv.slice(3)).then((code) => {
+  offline === undefined
+    ? main()
+    : offline.then((code) => {
         process.exitCode = code;
-      })
-    : main();
+      });
 
 entry.catch((error: unknown) => {
   startupLog("startup_failed", {

@@ -9,15 +9,53 @@ const IMMUTABLE = "public, max-age=31536000, immutable";
 const REVALIDATE = "no-cache";
 
 /**
+ * Browser features no page of Amber uses, switched off for the page and every frame in it.
+ * Left at the browser default, because Amber or the platform players it embeds rely on them:
+ * fullscreen, clipboard-read / clipboard-write, autoplay and picture-in-picture.
+ */
+export const PERMISSIONS_POLICY = [
+  "accelerometer",
+  "camera",
+  "display-capture",
+  "geolocation",
+  "gyroscope",
+  "hid",
+  "magnetometer",
+  "microphone",
+  "midi",
+  "payment",
+  "publickey-credentials-get",
+  "screen-wake-lock",
+  "serial",
+  "usb",
+  "xr-spatial-tracking",
+]
+  .map((feature) => `${feature}=()`)
+  .join(", ");
+
+/**
+ * One year, without `preload`: a preload listing outlives the deployment and cannot be
+ * withdrawn quickly, which an operator should decide on, not Amber.
+ */
+export const STRICT_TRANSPORT_SECURITY = "max-age=31536000";
+
+/**
  * Security headers on every server-mode response, set before routing so
  * rejections, static files and SSE streams (which copy the reply headers before they
- * hijack) all carry them.
+ * hijack) all carry them. `hsts` only for a public deployment: its origin is https on a
+ * real name, whereas a loopback origin may be plain http and must stay reachable as such.
  */
-export function installSecurityHeaders(app: FastifyInstance): void {
+export function installSecurityHeaders(app: FastifyInstance, options: { hsts?: boolean } = {}): void {
   app.addHook("onRequest", async (_request, reply) => {
     reply.header("content-security-policy", SERVER_CSP);
     reply.header("x-content-type-options", "nosniff");
     reply.header("referrer-policy", "strict-origin-when-cross-origin");
+    // For browsers that predate CSP `frame-ancestors`.
+    reply.header("x-frame-options", "DENY");
+    reply.header("permissions-policy", PERMISSIONS_POLICY);
+    if (options.hsts === true) {
+      reply.header("strict-transport-security", STRICT_TRANSPORT_SECURITY);
+    }
   });
 }
 

@@ -29,6 +29,8 @@ export interface AuthenticationOptions {
   publicOrigin?: string;
   /** Server mode: re-issues the session cookie whose expiry just slid. */
   renewCookie?: (request: FastifyRequest, reply: FastifyReply, renewedUntil: number) => void;
+  /** Local mode: a request without the sidecar token may still be one the relayed stream's ticket admits. */
+  ticketPrincipal?: (request: FastifyRequest) => RequestPrincipal | null;
 }
 
 /** Endpoints reachable without a session in server mode; local mode has none. */
@@ -58,7 +60,7 @@ export function installAuthentication(app: FastifyInstance, auth: AuthAdapter, o
       if (request.method === "OPTIONS") {
         return;
       }
-      request.principal = auth.authenticate({ headers: request.headers });
+      request.principal = auth.authenticate({ headers: request.headers }) ?? options.ticketPrincipal?.(request) ?? null;
       if (request.principal === null) {
         await reply.code(401).send({ error: appError("unauthenticated") });
       }

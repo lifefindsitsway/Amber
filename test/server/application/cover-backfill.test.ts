@@ -6,7 +6,6 @@ import { coverBackfillFailureReason, CoverBackfillService, type CoverBackfillSer
 import { AmberError, amberError, appError, isAmberError } from "../../../src/server/domain/errors.ts";
 import type { PlatformSourceAdapter } from "../../../src/server/ports/platform-source.ts";
 import { upstreamHttpStatus } from "../../../src/server/ports/upstream-status.ts";
-import { createAdmin } from "../../fixtures/pipeline/admin.ts";
 import { coverRig, rigContent, type CoverRigOptions } from "../../fixtures/platform/covers.ts";
 import { BOB, createHarness, LOCAL, type Harness } from "../../fixtures/pipeline/harness.ts";
 
@@ -251,16 +250,6 @@ describe("backfill lifecycle and ownership", () => {
     expect(await failureOf(() => backfill.remove(LOCAL, jobId))).toMatchObject({ class: "not_found" });
   });
 
-  it("abandons and forgets a deleted user's job", async () => {
-    const { h, backfill, rig } = setup();
-    rigContent(h, { owner: BOB.userId });
-    backfill.start(BOB, { mode: "stored" });
-    await vi.waitFor(() => expect(rig.calls).toHaveLength(1));
-    const { admin } = createAdmin(h, { coverBackfill: backfill });
-    await admin.deleteUser(LOCAL, BOB.userId);
-    expect(rig.calls[0]?.signal.aborted).toBe(true);
-    expect(backfill.status(BOB)).toEqual({ candidates: 0 });
-  });
 });
 
 describe("backfill failures, retry and refresh", () => {

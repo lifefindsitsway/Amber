@@ -1,7 +1,8 @@
 import type { FastifyInstance } from "fastify";
 import { maintenanceDtoSchema, maintenanceRequestSchema, systemActivityDtoSchema } from "../../../shared/dto/backup.ts";
-import { type AuthMeDto, authMeDtoSchema, versionDtoSchema } from "../../../shared/dto/system.ts";
+import { type AuthMeDto, authMeDtoSchema, updateCheckDtoSchema, versionDtoSchema } from "../../../shared/dto/system.ts";
 import type { RunMode } from "../../../shared/enums.ts";
+import type { UpdateCheckService } from "../../application/update-check.ts";
 import type { RequestPrincipal } from "../../domain/user.ts";
 import { principalOf } from "../auth.ts";
 import type { Maintenance } from "../maintenance.ts";
@@ -46,4 +47,12 @@ export function registerSystemRoutes(
     maintenance.disarm();
     return reply.code(204).send();
   });
+}
+
+/**
+ * `GET /api/system/update-check` [server]: the administrator's "check for updates". The role is
+ * checked before anything is fetched; the answer carries versions and notes only.
+ */
+export function registerUpdateCheckRoute(app: FastifyInstance, deps: { updateCheck: UpdateCheckService }): void {
+  app.get("/api/system/update-check", async (request, reply) => sendValidated(reply, 200, updateCheckDtoSchema, await deps.updateCheck.check(principalOf(request))));
 }

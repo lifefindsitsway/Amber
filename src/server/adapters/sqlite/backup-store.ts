@@ -9,7 +9,7 @@ import { nonEmptyCategories } from "./library-state.ts";
 interface MediaRow {
   id: string;
   content_id: string;
-  kind: "external_local" | "platform_cache";
+  kind: "external_local" | "managed_upload" | "platform_cache";
   storage_ref: string;
   display_name: string | null;
   size_bytes: number;
@@ -37,21 +37,25 @@ const STRIP_STATEMENTS = [
   "UPDATE user_settings SET platform_cookie_browser = NULL",
   "DELETE FROM media_asset WHERE kind IN ('extracted_audio', 'temporary')",
   "UPDATE media_asset SET availability = 'evicted' WHERE kind = 'platform_cache' AND id NOT IN (SELECT id FROM temp.backup_included)",
-  "UPDATE media_asset SET availability = 'missing' WHERE kind = 'managed_upload' OR (kind = 'external_local' AND id NOT IN (SELECT id FROM temp.backup_included))",
+  // Only the run mode's own kind of original is ever included; any other is left behind as missing.
+  "UPDATE media_asset SET availability = 'missing' WHERE kind IN ('external_local', 'managed_upload') AND id NOT IN (SELECT id FROM temp.backup_included)",
 ] as const;
 
 function invalid(reason: string): never {
   throw amberError("backup_invalid", `backup snapshot check failed: ${reason}`);
 }
 
-/** The client backup's database side over the live connection. */
+/** The backup's database side over the live connection. */
 export class SqliteBackupStore implements BackupStore {
   private readonly db: SqliteConnection;
   private readonly file: string;
+  private readonly originalKind: "external_local" | "managed_upload";
 
-  constructor(options: { db: SqliteConnection; file: string }) {
+  /** `originalKind`: the run mode's originals, `external_local` (the default) or `managed_upload` on a server. */
+  constructor(options: { db: SqliteConnection; file: string; originalKind?: "external_local" | "managed_upload" }) {
     this.db = options.db;
     this.file = options.file;
+    this.originalKind = options.originalKind ?? "external_local";
   }
 
   snapshotTo(path: string): void {
@@ -94,9 +98,9 @@ export class SqliteBackupStore implements BackupStore {
     const rows = this.db
       .prepare(
         `SELECT id, content_id, kind, storage_ref, display_name, size_bytes, fingerprint FROM media_asset
-         WHERE availability = 'available' AND kind IN ('external_local', 'platform_cache') ORDER BY id`,
+         WHERE availability = 'available' AND kind IN (?, 'platform_cache') ORDER BY id`,
       )
-      .all() as MediaRow[];
+      .all(this.originalKind) as MediaRow[];
     const toRow = (row: MediaRow): BackupMediaRow => ({
       assetId: row.id,
       contentId: row.content_id,
@@ -107,7 +111,7 @@ export class SqliteBackupStore implements BackupStore {
       ...(row.fingerprint === null ? {} : { fingerprint: row.fingerprint }),
     });
     return {
-      originals: rows.filter((row) => row.kind === "external_local").map(toRow),
+      originals: rows.filter((row) => row.kind === this.originalKind).map(toRow),
       caches: rows.filter((row) => row.kind === "platform_cache").map(toRow),
     };
   }
